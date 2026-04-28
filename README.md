@@ -1,10 +1,11 @@
 # PSEverything
 
-PSEverything is now Python-first: a terminal-only Windows file search TUI inspired by voidtools Everything. It uses only the Python standard library, ANSI console rendering, background indexing, query filtering, preview, persistence, bookmarks, tabs, and optional localhost HTTP search.
+PSEverything is now Python-first: a terminal-only Windows file search TUI inspired by voidtools Everything. It uses a Textual interface with a real searchable table, action buttons, background indexing, query filtering, preview, persistence, bookmarks, drive selection, safe Recycle Bin deletion, and optional localhost HTTP search.
 
 ## Launch
 
 ```powershell
+python -m pip install -r .\requirements.txt
 python .\PSEverything.py
 python .\PSEverything.py --self-test
 python .\PSEverything.py --drive C
@@ -17,7 +18,7 @@ Version: `0.2.0-python`.
 
 ## Files
 
-- `PSEverything.py` is the primary Python app and owns startup, shutdown, app state, ANSI rendering, indexing, search, persistence, HTTP, preview, and `--self-test`.
+- `PSEverything.py` is the primary Python app and owns startup, shutdown, app state, Textual rendering, indexing, search, persistence, HTTP, preview, Recycle Bin delete, and `--self-test`.
 - `PSEverything.ps1` and `Modules\*.ps1` are the earlier PowerShell implementation kept for reference and compatibility.
 - `Modules\Indexer.ps1` owns drive discovery, USN P/Invoke boundary, fallback recursive indexing, watcher updates, and shared index writes.
 - `Modules\Search.ps1` owns tokenization, AST evaluation, wildcard/regex cache, modifiers, duplicate mode, relevance, sorting, and result caps.
@@ -35,19 +36,21 @@ Choose another drive with `--drive D`, pass multiple `--drive` values, or use `-
 
 ## Keybindings
 
-Text input edits the search immediately. The interface is optimized for low-friction navigation:
+Text input edits the search immediately. The interface is optimized for low-friction navigation and simple buttons:
 
 - `F1` opens the in-app navigation cheat sheet.
-- `Up/Down` or `j/k` moves the selection.
+- `Up/Down` moves the table selection.
 - `PageUp/PageDown`, `Home`, and `End` jump through results.
 - `Enter` opens the selected file or folder.
-- `Delete` or `Ctrl+L` clears the query.
+- `Delete` opens a confirmation dialog and sends the selected file/folder to the Windows Recycle Bin.
+- `Ctrl+L` clears the query.
 - `F9` cycles common filters: All, Audio, Video, Images, Docs, Code, Exes, Archives, Bookmarks, Recent.
-- `Left/Right` or `Tab` switches tabs.
-- `Ctrl+N` opens a tab and `Ctrl+W` closes one.
+- `Tab` moves focus between the search box, table, buttons, and preview.
 - `F3` toggles case, `F4` toggles regex, `F6` cycles sort starting from biggest-to-smallest, `F11` toggles preview.
 - `Ctrl+S` bookmarks, `Ctrl+B` shows bookmarks, `Ctrl+P` scopes to the selected parent, `Ctrl+F` searches the selected full path.
 - `Ctrl+H` toggles HTTP, `Ctrl+T` toggles theme, `Esc` or `Ctrl+Q` quits.
+
+Visible buttons are available for the main workflows: Open, Parent, Copy Path, Delete, Filter, Drives, Sort, HTTP, and Help.
 
 Terminal hosts differ in how they report Ctrl+Shift and Alt combinations. Unsupported or ambiguous combinations are reported in the status bar instead of crashing.
 
@@ -99,10 +102,10 @@ Default port is `8876`, configurable in `settings.json`.
 
 ## Limitations And Troubleshooting
 
-- The Python app does not use the Everything service, external binaries, or third-party modules.
+- The Python app does not use the Everything service, Everything.exe, or external indexers. It uses Textual for the terminal interface.
 - Large-drive startup speed depends on filesystem size and disk speed. Results appear while the scan is still running; use `--drive` or `--root` to scope indexing when needed.
 - Some terminals report function/control keys differently. Unsupported keys are shown in the status bar.
-- The app restores cursor visibility, alternate screen, and ANSI reset on exit.
+- Delete is intentionally Recycle Bin only. If Windows cannot recycle an item, the app reports the error instead of permanently deleting it.
 
 ## Troubleshooting Commands
 

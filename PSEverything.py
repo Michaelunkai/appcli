@@ -29,10 +29,22 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import asyncio
 from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable
+
+try:
+    from textual import on
+    from textual.app import App as TextualApp, ComposeResult
+    from textual.binding import Binding
+    from textual.containers import Horizontal, Vertical
+    from textual.screen import ModalScreen
+    from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Static
+except ImportError:  # pragma: no cover - exercised only when dependency is missing.
+    TextualApp = None
+    ComposeResult = object
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -197,7 +209,7 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.settings = self.load_json("settings.json", {
             "theme": "dark",
-            "max_results": 10000,
+            "max_results": 1000000,
             "default_sort": "size_desc",
             "http_port": 8876,
             "roots": [],
@@ -1271,6 +1283,658 @@ def roots_from_drive_args(drives: list[str] | None) -> list[Path]:
     return roots
 
 
+def copy_text_to_clipboard(text: str) -> bool:
+    """Copy text to the Windows clipboard using Win32 APIs."""
+    if os.name != "nt":
+        return False
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if not user32.OpenClipboard(None):
+        return False
+    try:
+        user32.EmptyClipboard()
+        data = text + "\0"
+        handle = kernel32.GlobalAlloc(0x0002, len(data) * 2)
+        if not handle:
+            return False
+        locked = kernel32.GlobalLock(handle)
+        if not locked:
+            kernel32.GlobalFree(handle)
+            return False
+        ctypes.memmove(locked, data.encode("utf-16-le"), len(data) * 2)
+        kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(13, handle):
+            kernel32.GlobalFree(handle)
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def recycle_path(path: str) -> tuple[bool, str]:
+    """Send a file or folder to the Windows Recycle Bin without permanent fallback."""
+    if os.name != "nt":
+        return False, "Recycle Bin delete is only available on Windows"
+    if not Path(path).exists():
+        return False, "Path no longer exists"
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", ctypes.c_void_p),
+            ("wFunc", ctypes.c_uint),
+            ("pFrom", ctypes.c_wchar_p),
+            ("pTo", ctypes.c_wchar_p),
+            ("fFlags", ctypes.c_ushort),
+            ("fAnyOperationsAborted", ctypes.c_bool),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", ctypes.c_wchar_p),
+        ]
+
+    operation = SHFILEOPSTRUCTW()
+    operation.wFunc = 0x0003
+    operation.pFrom = str(Path(path)) + "\0\0"
+    operation.fFlags = 0x0040 | 0x0010 | 0x0400
+    result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
+    if result == 0 and not operation.fAnyOperationsAborted:
+        return True, "Moved to Recycle Bin"
+    return False, f"Recycle Bin operation failed with code {result}"
+
+
+class ConfirmDeleteScreen(ModalScreen[bool]):
+    """Confirmation dialog for safe Recycle Bin deletion."""
+
+    DEFAULT_CSS = """
+    ConfirmDeleteScreen {
+        align: center middle;
+    }
+    #delete-dialog {
+        width: 74;
+        height: auto;
+        border: tall $error;
+        background: $surface;
+        padding: 1 2;
+    }
+    #delete-title {
+        text-style: bold;
+        color: $error;
+        margin-bottom: 1;
+    }
+    #delete-buttons {
+        height: 3;
+        align-horizontal: right;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self.path = path
+
+    def compose(self) -> ComposeResult:
+        """Build the delete confirmation modal."""
+        with Vertical(id="delete-dialog"):
+            yield Label("Recycle selected item?", id="delete-title")
+            yield Static(self.path)
+            yield Static("The app will use the Windows Recycle Bin only. It will not permanently delete as a fallback.")
+            with Horizontal(id="delete-buttons"):
+                yield Button("Cancel", id="cancel-delete")
+                yield Button("Recycle Bin", variant="error", id="confirm-delete")
+
+    @on(Button.Pressed)
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Return the delete decision."""
+        self.dismiss(event.button.id == "confirm-delete")
+
+    def key_escape(self, event) -> None:
+        """Cancel deletion with Escape."""
+        event.stop()
+        self.dismiss(False)
+
+
+class HelpScreen(ModalScreen[None]):
+    """Keyboard and workflow help modal."""
+
+    DEFAULT_CSS = """
+    HelpScreen {
+        align: center middle;
+    }
+    #help-dialog {
+        width: 94;
+        height: auto;
+        border: round $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    #help-title {
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        """Build the help modal."""
+        yield Vertical(
+            Label("PSEverything controls", id="help-title"),
+            Static(
+                "Type to search | Arrows move | Enter open | Delete recycle | Ctrl+F focus search | Ctrl+L clear\n"
+                "F5 reindex | F6 sort | F9 filters | F10 drives | F11 preview | F12 export | Ctrl+H HTTP\n"
+                "Buttons are focusable with Tab. Click or press Enter/Space on a focused button.\n"
+                "Default launch scans C:\\ live and ranks biggest files first. Use --drive D or --all-drives to change scope."
+            ),
+            Button("Close", id="close-help", variant="primary"),
+            id="help-dialog",
+        )
+
+    @on(Button.Pressed, "#close-help")
+    def close_help(self) -> None:
+        """Close the help modal."""
+        self.dismiss(None)
+
+    def key_escape(self, event) -> None:
+        """Close help with Escape."""
+        event.stop()
+        self.dismiss(None)
+
+
+class DrivePickerScreen(ModalScreen[list[Path] | None]):
+    """Drive selection modal."""
+
+    DEFAULT_CSS = """
+    DrivePickerScreen {
+        align: center middle;
+    }
+    #drive-dialog {
+        width: 72;
+        height: auto;
+        border: round $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    #drive-buttons {
+        height: auto;
+        margin-top: 1;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        """Build drive buttons from mounted Windows drives."""
+        drives = available_windows_drives() or [Path.cwd()]
+        with Vertical(id="drive-dialog"):
+            yield Label("Choose a drive to scan live")
+            yield Static("Selecting a drive starts a new live biggest-first scan.")
+            with Horizontal(id="drive-buttons"):
+                for drive in drives:
+                    yield Button(str(drive), id=f"drive-{str(drive).replace(':', '').replace(chr(92), '')}")
+                yield Button("Cancel", id="cancel-drive")
+
+    @on(Button.Pressed)
+    def choose_drive(self, event: Button.Pressed) -> None:
+        """Return the selected drive root."""
+        if event.button.id == "cancel-drive":
+            self.dismiss(None)
+            return
+        label = str(event.button.label)
+        self.dismiss([Path(label)])
+
+    def key_escape(self, event) -> None:
+        """Close drive picker with Escape."""
+        event.stop()
+        self.dismiss(None)
+
+
+if TextualApp is not None:
+
+    class EverythingTextualApp(TextualApp):
+        """Textual UI for PSEverything."""
+
+        CSS = """
+        Screen {
+            background: #08111f;
+        }
+        #topbar {
+            height: 3;
+            background: #111827;
+            padding: 0 1;
+        }
+        #search {
+            width: 1fr;
+            margin: 0 1 0 0;
+        }
+        #actions {
+            height: 3;
+            background: #0f172a;
+            padding: 0 1;
+        }
+        Button {
+            margin-right: 1;
+        }
+        #main {
+            height: 1fr;
+        }
+        #results {
+            width: 1fr;
+            height: 1fr;
+        }
+        #preview {
+            width: 38;
+            min-width: 28;
+            border-left: solid #334155;
+            padding: 1;
+            color: #cbd5e1;
+        }
+        #status {
+            height: 1;
+            background: #1e293b;
+            color: #e2e8f0;
+            padding: 0 1;
+        }
+        """
+
+        BINDINGS = [
+            Binding("ctrl+f", "focus_search", "Search", show=True),
+            Binding("/", "focus_search", "Search", show=False),
+            Binding("f1", "help", "Help", show=True),
+            Binding("f5", "reindex", "Reindex", show=True),
+            Binding("f6", "cycle_sort", "Sort", show=True),
+            Binding("f9", "cycle_filter", "Filter", show=True),
+            Binding("f10", "pick_drive", "Drives", show=True),
+            Binding("f11", "toggle_preview", "Preview", show=True),
+            Binding("f12", "export", "Export", show=True),
+            Binding("delete", "delete_selected", "Delete", show=True),
+            Binding("enter", "open_selected", "Open", show=True),
+            Binding("ctrl+l", "clear_query", "Clear", show=True),
+            Binding("ctrl+h", "toggle_http", "HTTP", show=True),
+            Binding("ctrl+s", "bookmark", "Bookmark", show=True),
+            Binding("ctrl+p", "parent_scope", "Parent", show=False),
+            Binding("escape", "quit", "Quit", show=True),
+        ]
+
+        def __init__(self, roots: list[Path] | None = None, store_root: Path | None = None) -> None:
+            super().__init__()
+            self.store = Store(store_root)
+            self.status_queue: queue.Queue[str] = queue.Queue()
+            self.indexer = Indexer(self.store, self.status_queue)
+            self.search = SearchEngine()
+            self.roots = roots
+            self.search_text = ""
+            self.sort_mode = str(self.store.settings.get("default_sort", "size_desc"))
+            self.filter_index = 0
+            self.regex = False
+            self.case = False
+            self.preview_visible = True
+            self.results: list[Entry] = []
+            self.total = 0
+            self.http: HttpSearchServer | None = None
+            self.message = "Ready"
+            self.last_signature: tuple = ()
+
+        def compose(self) -> ComposeResult:
+            """Build the Textual layout."""
+            yield Header(show_clock=True)
+            with Horizontal(id="topbar"):
+                yield Input(id="search")
+                yield Button("Help", id="btn-help")
+            with Horizontal(id="actions"):
+                yield Button("Open", id="btn-open", variant="primary")
+                yield Button("Parent", id="btn-parent")
+                yield Button("Copy Path", id="btn-copy")
+                yield Button("Delete", id="btn-delete", variant="error")
+                yield Button("Filter", id="btn-filter")
+                yield Button("Drives", id="btn-drives")
+                yield Button("Sort", id="btn-sort")
+                yield Button("HTTP", id="btn-http")
+            with Horizontal(id="main"):
+                yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
+                yield Static("Preview", id="preview")
+            yield Static("Starting", id="status")
+            yield Footer()
+
+        def on_mount(self) -> None:
+            """Initialize table columns, timers, and live scan."""
+            table = self.query_one("#results", DataTable)
+            table.add_columns("Name", "Path", "Size", "Date Modified", "Type")
+            table.focus()
+            self.indexer.start(self.roots)
+            roots_text = ", ".join(str(p) for p in (self.roots or self.indexer.default_roots()))
+            self.message = f"Scanning live: {roots_text}"
+            self.set_interval(0.25, self.drain_status)
+            self.set_interval(0.5, self.refresh_results)
+            self.refresh_results()
+
+        def drain_status(self) -> None:
+            """Drain indexer status messages into the status bar."""
+            while True:
+                try:
+                    self.message = self.status_queue.get_nowait()
+                except queue.Empty:
+                    break
+            self.update_status()
+
+        def refresh_results(self) -> None:
+            """Refresh the results table from the current live index."""
+            entries = self.indexer.snapshot()
+            results, total = self.search.search(
+                entries,
+                self.search_text,
+                regex=self.regex,
+                case=self.case,
+                sort=self.sort_mode,
+                limit=int(self.store.settings.get("max_results", 1000000)),
+                bookmarks=self.store.bookmarks,
+            )
+            self.results = results
+            self.total = total
+            top_keys = tuple((e.path, e.size, e.modified) for e in results[:2000])
+            signature = (self.search_text, self.sort_mode, self.regex, self.case, len(entries), total, top_keys[:50])
+            if signature != self.last_signature:
+                try:
+                    self.populate_table(results[:2000])
+                except Exception:
+                    return
+                self.last_signature = signature
+            self.update_preview()
+            self.update_status()
+
+        def populate_table(self, results: list[Entry]) -> None:
+            """Populate the visible table rows."""
+            table = self.query_one("#results", DataTable)
+            table.clear()
+            for entry in results:
+                table.add_row(
+                    entry.name,
+                    entry.parent,
+                    format_size(entry.size),
+                    format_time(entry.modified),
+                    "Folder" if entry.is_dir else entry.ext.lstrip(".") or "file",
+                    key=entry.path,
+                )
+
+        def selected_entry(self) -> Entry | None:
+            """Return the entry selected in the table."""
+            table = self.query_one("#results", DataTable)
+            if not self.results or table.cursor_row < 0:
+                return None
+            index = min(table.cursor_row, len(self.results) - 1)
+            return self.results[index]
+
+        def update_preview(self) -> None:
+            """Update the preview panel for the current selection."""
+            try:
+                preview = self.query_one("#preview", Static)
+            except Exception:
+                return
+            preview.display = self.preview_visible
+            if not self.preview_visible:
+                return
+            entry = self.selected_entry()
+            if not entry:
+                preview.update("No selection\n\nType to search or wait for the live drive scan.")
+                return
+            preview.update("\n".join(build_preview_lines(entry, width=60, height=28)))
+
+        def update_status(self) -> None:
+            """Update the bottom status bar."""
+            try:
+                status = self.query_one("#status", Static)
+            except Exception:
+                return
+            http = f"HTTP:{self.http.port}" if self.http else "HTTP:off"
+            modes = []
+            if self.regex:
+                modes.append("REGEX")
+            if self.case:
+                modes.append("CASE")
+            mode_text = ",".join(modes) or "normal"
+            visible = min(len(self.results), 2000)
+            status.update(
+                f"{http} | {mode_text} | sort:{self.sort_mode} | indexed:{len(self.indexer.entries):,} | "
+                f"matches:{self.total:,} | table:{visible:,} | {self.message}"
+            )
+
+        @on(Input.Changed, "#search")
+        def on_search_changed(self, event: Input.Changed) -> None:
+            """Apply search text changes immediately."""
+            self.search_text = event.value
+            self.refresh_results()
+
+        @on(DataTable.RowSelected, "#results")
+        def on_row_selected(self, _event: DataTable.RowSelected) -> None:
+            """Open selected rows on double-enter style selection."""
+            self.action_open_selected()
+
+        @on(DataTable.RowHighlighted, "#results")
+        def on_row_highlighted(self, _event: DataTable.RowHighlighted) -> None:
+            """Refresh preview when the highlighted row changes."""
+            self.update_preview()
+
+        @on(Button.Pressed)
+        def on_button_pressed(self, event: Button.Pressed) -> None:
+            """Dispatch action buttons."""
+            actions = {
+                "btn-help": self.action_help,
+                "btn-open": self.action_open_selected,
+                "btn-parent": self.action_parent_scope,
+                "btn-copy": self.action_copy_path,
+                "btn-delete": self.action_delete_selected,
+                "btn-filter": self.action_cycle_filter,
+                "btn-drives": self.action_pick_drive,
+                "btn-sort": self.action_cycle_sort,
+                "btn-http": self.action_toggle_http,
+            }
+            action = actions.get(event.button.id or "")
+            if action:
+                action()
+
+        def action_focus_search(self) -> None:
+            """Focus the search input."""
+            self.set_focus(self.query_one("#search", Input))
+
+        def key_ctrl_f(self) -> None:
+            """Focus search for terminals that bypass binding dispatch."""
+            self.action_focus_search()
+
+        def key_slash(self) -> None:
+            """Focus search with slash, matching common finder UIs."""
+            self.action_focus_search()
+
+        def action_clear_query(self) -> None:
+            """Clear the search query."""
+            self.query_one("#search", Input).value = ""
+            self.search_text = ""
+            self.refresh_results()
+
+        def action_help(self) -> None:
+            """Show help modal."""
+            self.push_screen(HelpScreen())
+
+        def action_reindex(self) -> None:
+            """Restart live indexing."""
+            self.indexer.stop.set()
+            self.indexer = Indexer(self.store, self.status_queue)
+            self.indexer.start(self.roots)
+            self.message = "Reindex started"
+            self.refresh_results()
+
+        def action_cycle_sort(self) -> None:
+            """Cycle table sort modes."""
+            modes = ["size_desc", "size_asc", "name_asc", "name_desc", "path_asc", "path_desc", "dm_desc", "relevance", "runcount_desc"]
+            self.sort_mode = modes[(modes.index(self.sort_mode) + 1) % len(modes)] if self.sort_mode in modes else "size_desc"
+            self.store.settings["default_sort"] = self.sort_mode
+            self.message = f"Sort: {self.sort_mode}"
+            self.refresh_results()
+
+        def action_cycle_filter(self) -> None:
+            """Cycle common filters."""
+            self.filter_index = (self.filter_index + 1) % len(QUICK_FILTERS)
+            name, query_text = QUICK_FILTERS[self.filter_index]
+            self.query_one("#search", Input).value = query_text
+            self.search_text = query_text
+            self.message = f"Filter: {name}"
+            self.refresh_results()
+
+        def action_pick_drive(self) -> None:
+            """Open drive picker modal."""
+            self.push_screen(DrivePickerScreen(), self.apply_drive_selection)
+
+        def apply_drive_selection(self, roots: list[Path] | None) -> None:
+            """Start scanning the selected drive roots."""
+            if not roots:
+                return
+            self.roots = roots
+            self.store.settings["roots"] = [str(root) for root in roots]
+            self.action_reindex()
+
+        def action_toggle_preview(self) -> None:
+            """Toggle preview panel visibility."""
+            self.preview_visible = not self.preview_visible
+            self.update_preview()
+
+        def action_toggle_http(self) -> None:
+            """Toggle localhost HTTP search."""
+            if self.http:
+                self.http.stop()
+                self.http = None
+                self.message = "HTTP stopped"
+            else:
+                try:
+                    self.http = HttpSearchServer(self, self.store.settings.get("http_port", 8876))
+                    self.message = self.http.start()
+                except OSError as exc:
+                    self.http = None
+                    self.message = f"HTTP failed: {exc}"
+            self.update_status()
+
+        def action_bookmark(self) -> None:
+            """Bookmark the selected entry or current query."""
+            entry = self.selected_entry()
+            self.store.bookmarks.append({
+                "name": entry.name if entry else self.search_text,
+                "path": entry.path if entry else "",
+                "query": self.search_text,
+                "created": datetime.now().isoformat(),
+            })
+            self.store.save()
+            self.message = "Bookmark saved"
+
+        def action_parent_scope(self) -> None:
+            """Search within the selected item's parent path."""
+            entry = self.selected_entry()
+            if not entry:
+                return
+            query_text = f'parent:"{entry.parent}"'
+            self.query_one("#search", Input).value = query_text
+            self.search_text = query_text
+            self.refresh_results()
+
+        def action_copy_path(self) -> None:
+            """Copy selected path to clipboard."""
+            entry = self.selected_entry()
+            if not entry:
+                self.message = "Nothing selected"
+                return
+            self.message = "Path copied" if copy_text_to_clipboard(entry.path) else "Clipboard unavailable"
+            self.update_status()
+
+        def action_open_selected(self) -> None:
+            """Open selected file or folder."""
+            entry = self.selected_entry()
+            if not entry:
+                return
+            self.store.run_counts[entry.path] = self.store.run_counts.get(entry.path, 0) + 1
+            self.store.save()
+            try:
+                os.startfile(entry.path)  # type: ignore[attr-defined]
+                self.message = f"Opened {entry.name}"
+            except Exception as exc:
+                self.message = f"Open failed: {exc}"
+            self.update_status()
+
+        def action_delete_selected(self) -> None:
+            """Confirm and recycle the selected item."""
+            entry = self.selected_entry()
+            if not entry:
+                self.message = "Nothing selected"
+                self.update_status()
+                return
+            self.push_screen(ConfirmDeleteScreen(entry.path), lambda confirmed: self.finish_delete(entry, confirmed))
+
+        def finish_delete(self, entry: Entry, confirmed: bool) -> None:
+            """Recycle after confirmation and update index."""
+            if not confirmed:
+                self.message = "Delete cancelled"
+                self.update_status()
+                return
+            ok, msg = recycle_path(entry.path)
+            self.message = msg
+            if ok:
+                with self.indexer.lock:
+                    self.indexer.entries = [item for item in self.indexer.entries if item.path != entry.path]
+                self.refresh_results()
+            else:
+                self.update_status()
+
+        def action_export(self) -> None:
+            """Export current result set to CSV."""
+            path = self.store.root / f"export_{datetime.now():%Y%m%d_%H%M%S}.csv"
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=["name", "path", "size", "modified"])
+                writer.writeheader()
+                for entry in self.results:
+                    writer.writerow({"name": entry.name, "path": entry.path, "size": entry.size, "modified": datetime.fromtimestamp(entry.modified).isoformat()})
+            self.message = f"Exported {len(self.results):,} rows to {path}"
+            self.update_status()
+
+        def action_quit(self) -> None:
+            """Persist state and quit."""
+            if self.http:
+                self.http.stop()
+            self.indexer.stop.set()
+            self.store.settings["default_sort"] = self.sort_mode
+            self.store.save()
+            self.exit()
+
+else:
+
+    class EverythingTextualApp:
+        """Fallback used only when Textual is not installed."""
+
+        def __init__(self, *_args, **_kwargs) -> None:
+            raise RuntimeError("Textual is not installed. Run: python -m pip install -r requirements.txt")
+
+
+def build_preview_lines(entry: Entry, width: int, height: int) -> list[str]:
+    """Build preview text for the Textual preview pane."""
+    path = Path(entry.path)
+    lines = [
+        entry.name,
+        entry.path,
+        f"Size: {format_size(entry.size)}",
+        f"Modified: {format_time(entry.modified)}",
+        f"Type: {'Folder' if entry.is_dir else entry.ext or 'file'}",
+        "",
+    ]
+    if entry.is_dir:
+        try:
+            lines.extend(f"↳ {child.name}" for child in list(path.iterdir())[: max(0, height - len(lines))])
+        except OSError as exc:
+            lines.append(f"Cannot read folder: {exc}")
+    elif entry.size <= 1_000_000 and entry.ext in TYPE_MACROS["code"].union(TYPE_MACROS["doc"]):
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                lines.extend(line.rstrip("\n") for _, line in zip(range(max(0, height - len(lines))), handle))
+        except OSError as exc:
+            lines.append(f"Preview failed: {exc}")
+    else:
+        try:
+            data = path.read_bytes()[:256]
+            for i in range(0, len(data), 16):
+                lines.append(f"{i:08X}  " + " ".join(f"{b:02X}" for b in data[i:i + 16]))
+        except OSError as exc:
+            lines.append(f"Hex failed: {exc}")
+    return [fit_plain(line, width) for line in lines[:height]]
+
+
 def run_self_test() -> int:
     """Run deterministic smoke tests."""
     with tempfile.TemporaryDirectory(prefix="pseverything_py_") as tmp:
@@ -1321,6 +1985,25 @@ def run_self_test() -> int:
         app.store.save()
         app.store.save_index(entries)
         checks.append(("persistence", len(Store(Path(tmp) / "store").load_index()) >= 4))
+        if TextualApp is not None:
+            async def textual_smoke() -> bool:
+                textual_app = EverythingTextualApp([root], Path(tmp) / "textual-store")
+                async with textual_app.run_test(size=(140, 40)) as pilot:
+                    await pilot.pause(0.2)
+                    await pilot.press("f1")
+                    await pilot.pause(0.1)
+                    has_help = textual_app.screen_stack[-1].__class__.__name__ == "HelpScreen"
+                    await pilot.press("escape")
+                    await pilot.press("/")
+                    search_input = textual_app.query_one("#search", Input)
+                    await pilot.press("a", "l", "p", "h", "a")
+                    await pilot.pause(0.2)
+                    has_rows = textual_app.query_one("#results", DataTable).row_count > 0
+                    await pilot.press("f6")
+                    sort_changed = textual_app.sort_mode != "size_desc"
+                    return has_help and search_input.has_focus and has_rows and sort_changed
+
+            checks.append(("textual smoke", asyncio.run(textual_smoke())))
         failed = [name for name, ok in checks if not ok]
         for name, ok in checks:
             print(("PASS" if ok else "FAIL"), name)
@@ -1344,6 +2027,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
+    if TextualApp is None:
+        print("Textual is required for the TUI. Run: python -m pip install -r requirements.txt", file=sys.stderr)
+        return 2
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
     roots = [Path(p).resolve() for p in args.root] if args.root else []
     roots.extend(roots_from_drive_args(args.drive))
@@ -1352,7 +2038,7 @@ def main(argv: list[str] | None = None) -> int:
     roots = list(dict.fromkeys(roots))
     if not roots:
         roots = None
-    App(roots).start()
+    EverythingTextualApp(roots).run()
     return 0
 
 
