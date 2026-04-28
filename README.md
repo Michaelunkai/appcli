@@ -7,6 +7,9 @@ PSEverything is now Python-first: a terminal-only Windows file search TUI inspir
 ```powershell
 python .\PSEverything.py
 python .\PSEverything.py --self-test
+python .\PSEverything.py --drive C
+python .\PSEverything.py --drive D
+python .\PSEverything.py --all-drives
 python .\PSEverything.py --root "F:\study\projects"
 ```
 
@@ -24,9 +27,11 @@ Version: `0.2.0-python`.
 - `Modules\Persistence.ps1` owns settings, JSON stores, and binary `index_*.bin` cache files.
 - `Modules\Preview.ps1` owns text, hex, folder, and image metadata preview.
 
-## Indexing
+## Indexing And Biggest-First Mode
 
-The Python app indexes configured roots in a background thread using `os.walk`, with per-directory error handling. By default it scans available Windows drive roots, or pass `--root` one or more times to scope startup indexing.
+The Python app indexes in a background thread using `os.walk`, with per-directory error handling and live batch publication while the scan is still running. On Windows, the default launch scans all of `C:\` and shows results ranked from biggest to smallest immediately as batches arrive.
+
+Choose another drive with `--drive D`, pass multiple `--drive` values, or use `--all-drives` to scan every currently mounted Windows drive. Use `--root PATH` for a specific folder.
 
 ## Keybindings
 
@@ -40,7 +45,7 @@ Text input edits the search immediately. The interface is optimized for low-fric
 - `F9` cycles common filters: All, Audio, Video, Images, Docs, Code, Exes, Archives, Bookmarks, Recent.
 - `Left/Right` or `Tab` switches tabs.
 - `Ctrl+N` opens a tab and `Ctrl+W` closes one.
-- `F3` toggles case, `F4` toggles regex, `F6` cycles sort, `F11` toggles preview.
+- `F3` toggles case, `F4` toggles regex, `F6` cycles sort starting from biggest-to-smallest, `F11` toggles preview.
 - `Ctrl+S` bookmarks, `Ctrl+B` shows bookmarks, `Ctrl+P` scopes to the selected parent, `Ctrl+F` searches the selected full path.
 - `Ctrl+H` toggles HTTP, `Ctrl+T` toggles theme, `Esc` or `Ctrl+Q` quits.
 
@@ -95,7 +100,7 @@ Default port is `8876`, configurable in `settings.json`.
 ## Limitations And Troubleshooting
 
 - The Python app does not use the Everything service, external binaries, or third-party modules.
-- Large-drive startup speed depends on filesystem size and disk speed. Use `--root` to scope indexing when testing.
+- Large-drive startup speed depends on filesystem size and disk speed. Results appear while the scan is still running; use `--drive` or `--root` to scope indexing when needed.
 - Some terminals report function/control keys differently. Unsupported keys are shown in the status bar.
 - The app restores cursor visibility, alternate screen, and ANSI reset on exit.
 

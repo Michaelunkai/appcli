@@ -184,7 +184,7 @@ class Tab:
     scroll: int = 0
     regex: bool = False
     case: bool = False
-    sort: str = "relevance"
+    sort: str = "size_desc"
     preview: bool = True
 
 
@@ -198,6 +198,7 @@ class Store:
         self.settings = self.load_json("settings.json", {
             "theme": "dark",
             "max_results": 10000,
+            "default_sort": "size_desc",
             "http_port": 8876,
             "roots": [],
             "exclude": ["$Recycle.Bin", "System Volume Information", "__pycache__", ".git"],
@@ -475,6 +476,7 @@ class Indexer:
         """Start background indexing."""
         if self.thread and self.thread.is_alive():
             return
+        self.stop.clear()
         roots = roots or self.default_roots()
         self.thread = threading.Thread(target=self.rebuild, args=(roots,), daemon=True)
         self.thread.start()
@@ -485,12 +487,10 @@ class Indexer:
         if configured:
             return configured
         if os.name == "nt":
-            roots = []
-            for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-                root = Path(f"{letter}:\\")
-                if root.exists():
-                    roots.append(root)
-            return roots[:3] or [Path.cwd()]
+            c_root = Path("C:\\")
+            if c_root.exists():
+                return [c_root]
+            return available_windows_drives()[:1] or [Path.cwd()]
         return [Path.home()]
 
     def rebuild(self, roots: list[Path]) -> None:
@@ -505,8 +505,10 @@ class Indexer:
                 self.status.put(f"Indexing {root}")
                 for entry in self.walk_root(root, excluded):
                     new_entries.append(entry)
-                    if len(new_entries) % 1000 == 0:
-                        self.status.put(f"Indexed {len(new_entries):,} entries")
+                    if len(new_entries) % 500 == 0:
+                        with self.lock:
+                            self.entries = list(new_entries)
+                        self.status.put(f"Live index: {len(new_entries):,} entries from {root}")
             with self.lock:
                 self.entries = new_entries
             self.store.save_index(new_entries)
@@ -783,7 +785,8 @@ class Renderer:
                     "  Start typing to search the index",
                     "  Press F5 to rebuild the index",
                     "  Press F9 to cycle common filters",
-                    "  Use --root PATH for faster scoped startup",
+                    "  Default scans C:\\ live, biggest files first",
+                    "  Use --drive D or --all-drives to choose scope",
                 ]
                 return theme["bg"] + theme["line"] + BOX["v"] + theme["muted"] + fit(hints[row - 3], width - 2) + theme["line"] + BOX["v"]
             return theme["bg"] + theme["line"] + BOX["v"] + " " * (width - 2) + BOX["v"]
@@ -859,11 +862,11 @@ class App:
         self.status: queue.Queue[str] = queue.Queue()
         self.indexer = Indexer(self.store, self.status)
         self.search = SearchEngine()
-        self.tabs = [Tab()]
+        self.tabs = [Tab(sort=str(self.store.settings.get("default_sort", "size_desc")))]
         self.active_tab = 0
         self.total = 0
         self.theme = self.store.settings.get("theme", "dark") if self.store.settings.get("theme") in THEMES else "dark"
-        self.message = "Ready"
+        self.message = "Ready - scanning live, biggest files first"
         self.terminal = Terminal()
         self.renderer = Renderer(self.terminal)
         self.http: HttpSearchServer | None = None
@@ -889,6 +892,8 @@ class App:
                 ctypes.windll.kernel32.SetConsoleTitleW(f"{APP_NAME} Python")
             self.terminal.write(ALT_SCREEN + HIDE_CURSOR + CLEAR + "\x1b[H")
             self.indexer.start(self.roots)
+            roots_text = ", ".join(str(p) for p in (self.roots or self.indexer.default_roots()))
+            self.message = f"Scanning live: {roots_text}"
             self.refresh(force=True)
             while self.running:
                 self.drain_status()
@@ -1011,8 +1016,8 @@ class App:
             self.indexer.start(self.roots)
             self.message = "Reindex started"
         elif key == "f6":
-            modes = ["relevance", "name_asc", "name_desc", "path_asc", "path_desc", "size_desc", "dm_desc", "ext_asc", "runcount_desc"]
-            tab.sort = modes[(modes.index(tab.sort) + 1) % len(modes)] if tab.sort in modes else "relevance"
+            modes = ["size_desc", "size_asc", "relevance", "name_asc", "name_desc", "path_asc", "path_desc", "dm_desc", "ext_asc", "runcount_desc"]
+            tab.sort = modes[(modes.index(tab.sort) + 1) % len(modes)] if tab.sort in modes else "size_desc"
             self.refresh(True)
         elif key == "f11":
             tab.preview = not tab.preview
@@ -1040,7 +1045,7 @@ class App:
                 self.refresh(True)
         elif key == "ctrl_n":
             if len(self.tabs) < 9:
-                self.tabs.append(Tab())
+                self.tabs.append(Tab(sort=str(self.store.settings.get("default_sort", "size_desc"))))
                 self.active_tab = len(self.tabs) - 1
         elif key == "ctrl_w":
             if len(self.tabs) > 1:
@@ -1242,6 +1247,30 @@ def spinner() -> str:
     return "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 12) % 10]
 
 
+def available_windows_drives() -> list[Path]:
+    """Return existing Windows drive roots."""
+    if os.name != "nt":
+        return []
+    roots = []
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        root = Path(f"{letter}:\\")
+        if root.exists():
+            roots.append(root)
+    return roots
+
+
+def roots_from_drive_args(drives: list[str] | None) -> list[Path]:
+    """Convert --drive arguments like C or D: to drive root paths."""
+    roots: list[Path] = []
+    for drive in drives or []:
+        cleaned = drive.strip().rstrip("\\/")
+        if len(cleaned) == 1:
+            cleaned = f"{cleaned}:"
+        root = Path(cleaned + "\\") if os.name == "nt" and cleaned.endswith(":") else Path(cleaned)
+        roots.append(root.resolve() if root.exists() else root)
+    return roots
+
+
 def run_self_test() -> int:
     """Run deterministic smoke tests."""
     with tempfile.TemporaryDirectory(prefix="pseverything_py_") as tmp:
@@ -1263,6 +1292,7 @@ def run_self_test() -> int:
         checks.append(("search size", app.search.search(entries, "size:>1b")[1] >= 3))
         checks.append(("regex", app.search.search(entries, r".*\.py$", regex=True)[1] == 1))
         app.refresh(True)
+        checks.append(("default biggest first", app.tab.sort == "size_desc" and bool(app.tab.results) and app.tab.results[0].size >= app.tab.results[-1].size))
         frame = app.renderer.compose(app)
         checks.append(("render", "PSEverything" in strip_ansi(frame) and "alpha" in strip_ansi(frame)))
         app.handle_key("f1")
@@ -1308,12 +1338,20 @@ def main(argv: list[str] | None = None) -> int:
     """Program entrypoint."""
     parser = argparse.ArgumentParser(description="PSEverything Python TUI")
     parser.add_argument("--root", action="append", help="Root to index. Can be passed multiple times.")
+    parser.add_argument("--drive", action="append", help="Windows drive to index, for example C or D:. Can be passed multiple times.")
+    parser.add_argument("--all-drives", action="store_true", help="Index every currently mounted Windows drive.")
     parser.add_argument("--self-test", action="store_true", help="Run non-interactive verification.")
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
-    roots = [Path(p).resolve() for p in args.root] if args.root else None
+    roots = [Path(p).resolve() for p in args.root] if args.root else []
+    roots.extend(roots_from_drive_args(args.drive))
+    if args.all_drives:
+        roots.extend(available_windows_drives())
+    roots = list(dict.fromkeys(roots))
+    if not roots:
+        roots = None
     App(roots).start()
     return 0
 
