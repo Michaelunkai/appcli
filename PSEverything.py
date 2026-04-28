@@ -1,0 +1,1170 @@
+#!/usr/bin/env python3
+"""
+PSEverything Python TUI.
+
+A standard-library, terminal-only Windows file search app with a styled ANSI
+interface, background indexing, query filtering, preview, persistence, tabs,
+bookmarks, and optional localhost HTTP search.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import ctypes
+import dataclasses
+import fnmatch
+import html
+import http.server
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import signal
+import socket
+import socketserver
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from collections import OrderedDict, defaultdict, deque
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Callable, Iterable
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+APP_NAME = "PSEverything"
+VERSION = "0.2.0-python"
+RESET = "\x1b[0m"
+ALT_SCREEN = "\x1b[?1049h"
+MAIN_SCREEN = "\x1b[?1049l"
+HIDE_CURSOR = "\x1b[?25l"
+SHOW_CURSOR = "\x1b[?25h"
+CLEAR = "\x1b[2J"
+
+BOX = {
+    "h": "─",
+    "v": "│",
+    "tl": "╭",
+    "tr": "╮",
+    "bl": "╰",
+    "br": "╯",
+}
+
+THEMES = {
+    "dark": {
+        "bg": "\x1b[48;2;10;14;23m",
+        "panel": "\x1b[48;2;17;24;39m",
+        "panel2": "\x1b[48;2;24;34;54m",
+        "fg": "\x1b[38;2;226;232;240m",
+        "muted": "\x1b[38;2;148;163;184m",
+        "line": "\x1b[38;2;56;189;248m",
+        "accent": "\x1b[38;2;251;191;36m",
+        "green": "\x1b[38;2;74;222;128m",
+        "cyan": "\x1b[38;2;34;211;238m",
+        "red": "\x1b[38;2;248;113;113m",
+        "selected": "\x1b[38;2;15;23;42m\x1b[48;2;125;211;252m",
+        "tab": "\x1b[38;2;255;255;255m\x1b[48;2;37;99;235m",
+    },
+    "light": {
+        "bg": "\x1b[48;2;242;246;252m",
+        "panel": "\x1b[48;2;230;239;252m",
+        "panel2": "\x1b[48;2;214;229;248m",
+        "fg": "\x1b[38;2;15;23;42m",
+        "muted": "\x1b[38;2;71;85;105m",
+        "line": "\x1b[38;2;2;132;199m",
+        "accent": "\x1b[38;2;180;83;9m",
+        "green": "\x1b[38;2;21;128;61m",
+        "cyan": "\x1b[38;2;8;145;178m",
+        "red": "\x1b[38;2;185;28;28m",
+        "selected": "\x1b[38;2;255;255;255m\x1b[48;2;37;99;235m",
+        "tab": "\x1b[38;2;255;255;255m\x1b[48;2;29;78;216m",
+    },
+}
+
+TYPE_MACROS = {
+    "audio": {".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a"},
+    "video": {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm"},
+    "image": {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tiff"},
+    "doc": {".txt", ".md", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv"},
+    "code": {".py", ".ps1", ".psm1", ".json", ".js", ".ts", ".tsx", ".html", ".css", ".md", ".yml", ".yaml", ".toml"},
+    "exe": {".exe", ".msi", ".cmd", ".bat", ".ps1"},
+    "archive": {".zip", ".7z", ".rar", ".tar", ".gz", ".bz2"},
+}
+
+
+@dataclasses.dataclass(slots=True)
+class Entry:
+    """Indexed filesystem entry."""
+
+    path: str
+    name: str
+    parent: str
+    size: int
+    modified: float
+    created: float
+    accessed: float
+    is_dir: bool
+    ext: str
+    drive: str
+    depth: int
+    hidden: bool = False
+    run_count: int = 0
+    child_count: int = -1
+    relevance: int = 0
+
+    def to_json(self) -> dict:
+        """Return a compact JSON-serializable representation."""
+        return dataclasses.asdict(self)
+
+    @staticmethod
+    def from_path(path: Path, root: Path, run_count: int = 0) -> "Entry":
+        """Create an index entry from a filesystem path."""
+        stat = path.stat()
+        is_dir = path.is_dir()
+        try:
+            drive = path.anchor.rstrip("\\/")
+        except OSError:
+            drive = ""
+        try:
+            rel = path.relative_to(root)
+            depth = len(rel.parts)
+        except ValueError:
+            depth = len(path.parts)
+        child_count = -1
+        if is_dir:
+            try:
+                child_count = sum(1 for _ in path.iterdir())
+            except OSError:
+                child_count = -1
+        return Entry(
+            path=str(path),
+            name=path.name or str(path),
+            parent=str(path.parent),
+            size=0 if is_dir else stat.st_size,
+            modified=stat.st_mtime,
+            created=stat.st_ctime,
+            accessed=stat.st_atime,
+            is_dir=is_dir,
+            ext="" if is_dir else path.suffix.lower(),
+            drive=drive,
+            depth=depth,
+            hidden=path.name.startswith(".") or bool(getattr(stat, "st_file_attributes", 0) & 2),
+            run_count=run_count,
+            child_count=child_count,
+        )
+
+
+@dataclasses.dataclass
+class Tab:
+    """Independent search tab context."""
+
+    query: str = ""
+    results: list[Entry] = dataclasses.field(default_factory=list)
+    selected: int = 0
+    scroll: int = 0
+    regex: bool = False
+    case: bool = False
+    sort: str = "relevance"
+    preview: bool = True
+
+
+class Store:
+    """JSON persistence under APPDATA/PSEverythingPy."""
+
+    def __init__(self, root: Path | None = None) -> None:
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        self.root = root or base / "PSEverythingPy"
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.settings = self.load_json("settings.json", {
+            "theme": "dark",
+            "max_results": 10000,
+            "http_port": 8876,
+            "roots": [],
+            "exclude": ["$Recycle.Bin", "System Volume Information", "__pycache__", ".git"],
+        })
+        self.bookmarks: list[dict] = self.load_json("bookmarks.json", [])
+        self.history: list[str] = self.load_json("history.json", [])
+        self.run_counts: dict[str, int] = self.load_json("runcounts.json", {})
+
+    def path(self, name: str) -> Path:
+        """Return a file path inside the persistence root."""
+        return self.root / name
+
+    def load_json(self, name: str, default):
+        """Load JSON and quarantine corrupt files."""
+        path = self.path(name)
+        if not path.exists():
+            return default
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            corrupt = path.with_suffix(path.suffix + f".corrupt.{int(time.time())}")
+            try:
+                path.replace(corrupt)
+            except OSError:
+                pass
+            return default
+
+    def save_json(self, name: str, value) -> None:
+        """Atomically save JSON."""
+        path = self.path(name)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(value, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def save(self) -> None:
+        """Persist user data."""
+        self.save_json("settings.json", self.settings)
+        self.save_json("bookmarks.json", self.bookmarks[-200:])
+        self.save_json("history.json", self.history[-50:])
+        self.save_json("runcounts.json", self.run_counts)
+
+    def save_index(self, entries: list[Entry]) -> None:
+        """Persist an index snapshot as JSON lines."""
+        path = self.path("index.jsonl")
+        tmp = path.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            for entry in entries:
+                handle.write(json.dumps(entry.to_json(), separators=(",", ":")) + "\n")
+        tmp.replace(path)
+
+    def load_index(self) -> list[Entry]:
+        """Load a cached index snapshot."""
+        path = self.path("index.jsonl")
+        if not path.exists():
+            return []
+        entries: list[Entry] = []
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    if line.strip():
+                        entries.append(Entry(**json.loads(line)))
+        except (OSError, json.JSONDecodeError, TypeError):
+            return []
+        return entries
+
+
+class RegexCache:
+    """Small LRU cache for compiled regex patterns."""
+
+    def __init__(self, limit: int = 200) -> None:
+        self.limit = limit
+        self.items: OrderedDict[tuple[str, int], re.Pattern] = OrderedDict()
+
+    def get(self, pattern: str, flags: int) -> re.Pattern:
+        """Return a cached compiled regex."""
+        key = (pattern, flags)
+        if key in self.items:
+            self.items.move_to_end(key)
+            return self.items[key]
+        compiled = re.compile(pattern, flags)
+        self.items[key] = compiled
+        while len(self.items) > self.limit:
+            self.items.popitem(last=False)
+        return compiled
+
+
+class SearchEngine:
+    """Query parser and evaluator."""
+
+    def __init__(self) -> None:
+        self.regex_cache = RegexCache()
+
+    def search(self, entries: Iterable[Entry], query: str, *, regex: bool = False, case: bool = False, sort: str = "relevance", limit: int = 10000, bookmarks: list[dict] | None = None) -> tuple[list[Entry], int]:
+        """Search entries and return capped results plus total match count."""
+        bookmarks = bookmarks or []
+        if regex and query:
+            flags = 0 if case else re.IGNORECASE
+            try:
+                pattern = self.regex_cache.get(query, flags)
+            except re.error:
+                return [], 0
+            matched = [self.score(e, query) for e in entries if pattern.search(e.path)]
+        elif "dupe:" in query.lower():
+            matched = self.find_duplicates(entries, query)
+        else:
+            groups = self.parse_or_groups(query)
+            matched = [self.score(e, query) for e in entries if self.match_groups(e, groups, case, bookmarks)]
+        total = len(matched)
+        matched = self.sort(matched, sort)
+        return matched[:limit], total
+
+    def parse_or_groups(self, query: str) -> list[list[tuple[bool, str]]]:
+        """Parse a query into OR groups with implicit AND terms."""
+        tokens = re.findall(r'"(?:\\"|[^"])*"|\||\S+', query)
+        if not tokens:
+            return [[]]
+        groups: list[list[tuple[bool, str]]] = [[]]
+        negate_next = False
+        for token in tokens:
+            upper = token.upper()
+            if token == "|" or upper == "OR":
+                groups.append([])
+                negate_next = False
+                continue
+            if upper == "AND":
+                continue
+            if upper == "NOT" or token == "!":
+                negate_next = True
+                continue
+            negated = negate_next or token.startswith("!")
+            token = token[1:] if token.startswith("!") else token
+            negate_next = False
+            groups[-1].append((negated, self.unquote(token)))
+        return groups
+
+    @staticmethod
+    def unquote(token: str) -> str:
+        """Remove one layer of double quotes."""
+        if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+            return token[1:-1].replace('\\"', '"')
+        return token
+
+    def match_groups(self, entry: Entry, groups: list[list[tuple[bool, str]]], case: bool, bookmarks: list[dict]) -> bool:
+        """Evaluate OR groups against an entry."""
+        for group in groups:
+            ok = True
+            for negated, token in group:
+                hit = self.match_token(entry, token, case, bookmarks)
+                if negated:
+                    hit = not hit
+                if not hit:
+                    ok = False
+                    break
+            if ok:
+                return True
+        return False
+
+    def match_token(self, entry: Entry, token: str, case: bool, bookmarks: list[dict]) -> bool:
+        """Evaluate a term or modifier against an entry."""
+        key, sep, value = token.partition(":")
+        if sep and key.lower() in {"path", "name", "ext", "size", "dm", "dc", "da", "type", "empty", "parent", "root", "depth", "childcount", "runcount", "bookmark"}:
+            return self.match_modifier(entry, key.lower(), value, case, bookmarks)
+        name = entry.name if case else entry.name.lower()
+        needle = token if case else token.lower()
+        if "*" in needle or "?" in needle:
+            return fnmatch.fnmatchcase(name, needle) if case else fnmatch.fnmatch(name, needle)
+        return needle in name
+
+    def match_modifier(self, entry: Entry, key: str, value: str, case: bool, bookmarks: list[dict]) -> bool:
+        """Evaluate supported modifiers."""
+        cmp_value = value if case else value.lower()
+        if key == "path":
+            target = entry.path if case else entry.path.lower()
+            return cmp_value in target
+        if key == "name":
+            target = entry.name if case else entry.name.lower()
+            return cmp_value in target
+        if key == "ext":
+            return entry.ext.lstrip(".").lower() == value.lower().lstrip(".")
+        if key == "type":
+            return entry.ext.lower() in TYPE_MACROS.get(value.lower(), set())
+        if key == "size":
+            return number_filter(entry.size, value, parse_size)
+        if key in {"dm", "dc", "da"}:
+            timestamp = {"dm": entry.modified, "dc": entry.created, "da": entry.accessed}[key]
+            return date_filter(datetime.fromtimestamp(timestamp), value)
+        if key == "empty":
+            return entry.size == 0 or (entry.is_dir and entry.child_count == 0)
+        if key == "parent":
+            target = entry.parent if case else entry.parent.lower()
+            return cmp_value in target
+        if key == "root":
+            return entry.drive.lower().rstrip("\\/") == value.lower().rstrip("\\/")
+        if key == "depth":
+            return number_filter(entry.depth, value, int)
+        if key == "childcount":
+            return entry.child_count >= 0 and number_filter(entry.child_count, value, int)
+        if key == "runcount":
+            return number_filter(entry.run_count, value, int)
+        if key == "bookmark":
+            return any(b.get("path") == entry.path or b.get("query", "").lower() in entry.path.lower() for b in bookmarks)
+        return False
+
+    def find_duplicates(self, entries: Iterable[Entry], query: str) -> list[Entry]:
+        """Find entries with duplicate case-insensitive names."""
+        by_name: dict[str, list[Entry]] = defaultdict(list)
+        for entry in entries:
+            by_name[entry.name.lower()].append(entry)
+        matched: list[Entry] = []
+        for group in by_name.values():
+            if len(group) > 1:
+                matched.extend(self.score(entry, query) for entry in group)
+        return matched
+
+    @staticmethod
+    def score(entry: Entry, query: str) -> Entry:
+        """Attach relevance score to an entry."""
+        q = re.sub(r'["*?]', "", query).strip().lower()
+        score = 10
+        if q:
+            low_name = entry.name.lower()
+            low_path = entry.path.lower()
+            if low_name == q:
+                score = 100
+            elif low_name.startswith(q):
+                score = 80
+            elif q in low_name:
+                score = 60
+            elif entry.ext.lstrip(".") == q.lstrip("."):
+                score = 45
+            elif q in low_path:
+                score = 25
+        entry.relevance = score
+        return entry
+
+    @staticmethod
+    def sort(entries: list[Entry], mode: str) -> list[Entry]:
+        """Sort entries by a named mode."""
+        reverse_modes = {"name_desc", "path_desc", "size_desc", "dm_desc", "created_desc", "accessed_desc", "ext_desc", "runcount_desc", "relevance"}
+        key_map: dict[str, Callable[[Entry], object]] = {
+            "name_asc": lambda e: (e.name.lower(), e.path.lower()),
+            "name_desc": lambda e: (e.name.lower(), e.path.lower()),
+            "path_asc": lambda e: e.path.lower(),
+            "path_desc": lambda e: e.path.lower(),
+            "size_asc": lambda e: e.size,
+            "size_desc": lambda e: e.size,
+            "dm_asc": lambda e: e.modified,
+            "dm_desc": lambda e: e.modified,
+            "created_asc": lambda e: e.created,
+            "created_desc": lambda e: e.created,
+            "accessed_asc": lambda e: e.accessed,
+            "accessed_desc": lambda e: e.accessed,
+            "ext_asc": lambda e: (e.ext, e.name.lower()),
+            "ext_desc": lambda e: (e.ext, e.name.lower()),
+            "runcount_desc": lambda e: e.run_count,
+            "relevance": lambda e: (e.relevance, e.name.lower()),
+        }
+        key = key_map.get(mode, key_map["relevance"])
+        return sorted(entries, key=key, reverse=mode in reverse_modes)
+
+
+class Indexer:
+    """Background filesystem indexer."""
+
+    def __init__(self, store: Store, status: queue.Queue[str]) -> None:
+        self.store = store
+        self.status = status
+        self.entries: list[Entry] = store.load_index()
+        self.lock = threading.RLock()
+        self.stop = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.indexing = False
+
+    def start(self, roots: list[Path] | None = None) -> None:
+        """Start background indexing."""
+        if self.thread and self.thread.is_alive():
+            return
+        roots = roots or self.default_roots()
+        self.thread = threading.Thread(target=self.rebuild, args=(roots,), daemon=True)
+        self.thread.start()
+
+    def default_roots(self) -> list[Path]:
+        """Return configured roots or safe defaults."""
+        configured = [Path(p) for p in self.store.settings.get("roots", []) if p]
+        if configured:
+            return configured
+        if os.name == "nt":
+            roots = []
+            for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+                root = Path(f"{letter}:\\")
+                if root.exists():
+                    roots.append(root)
+            return roots[:3] or [Path.cwd()]
+        return [Path.home()]
+
+    def rebuild(self, roots: list[Path]) -> None:
+        """Rebuild the in-memory index by walking roots."""
+        self.indexing = True
+        new_entries: list[Entry] = []
+        excluded = tuple(str(x).lower() for x in self.store.settings.get("exclude", []))
+        try:
+            for root in roots:
+                if self.stop.is_set():
+                    break
+                self.status.put(f"Indexing {root}")
+                for entry in self.walk_root(root, excluded):
+                    new_entries.append(entry)
+                    if len(new_entries) % 1000 == 0:
+                        self.status.put(f"Indexed {len(new_entries):,} entries")
+            with self.lock:
+                self.entries = new_entries
+            self.store.save_index(new_entries)
+            self.status.put(f"Index complete: {len(new_entries):,} entries")
+        except Exception as exc:
+            self.status.put(f"Index error: {exc}")
+        finally:
+            self.indexing = False
+
+    def walk_root(self, root: Path, excluded: tuple[str, ...]) -> Iterable[Entry]:
+        """Yield entries from one root with per-directory error handling."""
+        run_counts = self.store.run_counts
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=lambda e: self.status.put(f"Denied: {e.filename}")):
+            if self.stop.is_set():
+                return
+            dirnames[:] = [d for d in dirnames if not any(x in d.lower() for x in excluded)]
+            current = Path(dirpath)
+            try:
+                yield Entry.from_path(current, root, run_counts.get(str(current), 0))
+            except OSError as exc:
+                self.status.put(f"Skip {current}: {exc}")
+            for name in filenames:
+                path = current / name
+                if any(x in name.lower() for x in excluded):
+                    continue
+                try:
+                    yield Entry.from_path(path, root, run_counts.get(str(path), 0))
+                except OSError as exc:
+                    self.status.put(f"Skip {path}: {exc}")
+
+    def snapshot(self) -> list[Entry]:
+        """Return a thread-safe copy of entries."""
+        with self.lock:
+            return list(self.entries)
+
+
+class HttpSearchServer:
+    """Optional localhost HTTP search server."""
+
+    def __init__(self, app: "App", port: int) -> None:
+        self.app = app
+        self.port = port
+        self.httpd: socketserver.TCPServer | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> str:
+        """Start the server."""
+        app = self.app
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/search":
+                    query = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
+                    results, _ = app.search.search(app.indexer.snapshot(), query, limit=200, bookmarks=app.store.bookmarks)
+                    body = json.dumps([
+                        {"name": r.name, "path": r.path, "size": r.size, "dateModified": datetime.fromtimestamp(r.modified).isoformat()}
+                        for r in results
+                    ]).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = self.html().encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def html(self) -> str:
+                return """<!doctype html><meta charset=utf-8><title>PSEverything</title>
+<style>body{margin:40px;background:#07111f;color:#eaf2ff;font:16px Consolas,monospace}input{width:90%;padding:12px;background:#10213b;color:#fff;border:1px solid #38bdf8;border-radius:10px}li{padding:6px}</style>
+<h1>PSEverything Python Search</h1><input id=q autofocus aria-label=Search><ul id=r></ul>
+<script>async function run(){let q=document.getElementById('q').value;let d=await fetch('/search?q='+encodeURIComponent(q)).then(r=>r.json());r.innerHTML=d.map(x=>`<li><b>${x.name}</b><br>${x.path}</li>`).join('')}q.oninput=run;run()</script>"""
+
+            def log_message(self, *_args) -> None:
+                return
+
+        self.httpd = socketserver.TCPServer(("127.0.0.1", self.port), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        return f"HTTP on http://127.0.0.1:{self.port}/"
+
+    def stop(self) -> None:
+        """Stop the server."""
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+
+
+class Terminal:
+    """ANSI terminal helpers and keyboard reading."""
+
+    def __init__(self) -> None:
+        self.is_windows = os.name == "nt"
+        if self.is_windows:
+            self.msvcrt = __import__("msvcrt")
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-11)
+            mode = ctypes.c_uint()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+
+    def size(self) -> tuple[int, int]:
+        """Return terminal size."""
+        s = shutil.get_terminal_size((120, 36))
+        return max(80, s.columns), max(24, s.lines)
+
+    def write(self, text: str) -> None:
+        """Write directly to stdout."""
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    def read_key(self) -> str | None:
+        """Read one non-blocking key."""
+        if self.is_windows:
+            if not self.msvcrt.kbhit():
+                return None
+            ch = self.msvcrt.getwch()
+            if ch in ("\x00", "\xe0"):
+                code = self.msvcrt.getwch()
+                return {
+                    "H": "up",
+                    "P": "down",
+                    "K": "left",
+                    "M": "right",
+                    "I": "pageup",
+                    "Q": "pagedown",
+                    "G": "home",
+                    "O": "end",
+                    "S": "delete",
+                    ";": "f1",
+                    "<": "f2",
+                    "=": "f3",
+                    ">": "f4",
+                    "?": "f5",
+                    "@": "f6",
+                    "A": "f7",
+                    "B": "f8",
+                    "C": "f9",
+                    "D": "f10",
+                    "\x85": "f11",
+                    "\x86": "f12",
+                }.get(code, f"special:{ord(code)}")
+            control = {
+                "\x03": "ctrl_c",
+                "\x08": "backspace",
+                "\r": "enter",
+                "\x1b": "escape",
+                "\t": "tab",
+                "\x13": "ctrl_s",
+                "\x02": "ctrl_b",
+                "\x06": "ctrl_f",
+                "\x04": "ctrl_d",
+                "\x11": "ctrl_q",
+                "\x01": "ctrl_a",
+                "\x12": "ctrl_r",
+                "\x07": "ctrl_g",
+                "\x0e": "ctrl_n",
+                "\x17": "ctrl_w",
+                "\x14": "ctrl_t",
+                "\x0b": "ctrl_k",
+                "\x10": "ctrl_p",
+                "\x1a": "ctrl_z",
+                "\x18": "ctrl_x",
+                "\x05": "ctrl_e",
+                "\x0c": "ctrl_l",
+            }
+            return control.get(ch, ch if ch >= " " else None)
+        return None
+
+
+class Renderer:
+    """Beautiful ANSI double-buffer renderer."""
+
+    def __init__(self, terminal: Terminal) -> None:
+        self.terminal = terminal
+        self.previous = ""
+
+    def draw(self, app: "App") -> None:
+        """Render the current app state."""
+        frame = self.compose(app)
+        if frame != self.previous:
+            self.terminal.write("\x1b[H" + frame)
+            self.previous = frame
+
+    def compose(self, app: "App") -> str:
+        """Compose a full-screen frame."""
+        width, height = self.terminal.size()
+        theme = THEMES[app.theme]
+        tab = app.tab
+        preview_w = max(28, width // 3) if tab.preview else 0
+        side_w = 16
+        body_h = height - 6
+        table_w = width - side_w - preview_w - 2
+        lines: list[str] = []
+        lines.append(theme["bg"] + theme["fg"] + self.header(app, width) + RESET)
+        lines.append(theme["panel"] + self.tabs(app, width, theme) + RESET)
+        search = f"  🔎 {tab.query}"
+        flags = f"{'[REGEX]' if tab.regex else ''}{'[CASE]' if tab.case else ''}  {len(tab.results):,}/{app.total:,}"
+        lines.append(theme["panel2"] + theme["fg"] + fit(search, width - len(flags) - 1) + theme["accent"] + flags + RESET)
+        for i in range(body_h):
+            left = self.sidebar(app, side_w, i, theme)
+            table = self.table(app, table_w, body_h, i, theme)
+            preview = self.preview(app, preview_w, body_h, i, theme) if preview_w else ""
+            lines.append(left + table + preview + RESET)
+        lines.append(theme["panel2"] + theme["fg"] + self.status(app, width, theme) + RESET)
+        return "\n".join(lines[:height])
+
+    def header(self, app: "App", width: int) -> str:
+        """Render the top brand bar."""
+        title = f" ✦ {APP_NAME} Python {VERSION} "
+        subtitle = f"indexed {len(app.indexer.entries):,} | {spinner()} | q quit | F1 help"
+        return gradient_title(title, width - len(strip_ansi(subtitle))) + subtitle
+
+    def tabs(self, app: "App", width: int, theme: dict[str, str]) -> str:
+        """Render tab labels."""
+        parts = []
+        for idx, tab in enumerate(app.tabs[:9], start=1):
+            label = (tab.query[:14] or "New Search").ljust(14)
+            style = theme["tab"] if idx - 1 == app.active_tab else theme["panel"] + theme["muted"]
+            parts.append(f"{style} {idx}:{label} {RESET}")
+        return fit("".join(parts), width)
+
+    def sidebar(self, app: "App", width: int, row: int, theme: dict[str, str]) -> str:
+        """Render left filter rail."""
+        items = ["Audio", "Video", "Images", "Docs", "Code", "Exes", "Archives", "Bookmarks", "Recent", "", "F3 Case", "F4 Regex", "F5 Reindex", "F11 Preview", "Ctrl+H HTTP"]
+        text = items[row] if row < len(items) else ""
+        return theme["panel"] + theme["line"] + BOX["v"] + theme["fg"] + fit(text, width - 1)
+
+    def table(self, app: "App", width: int, height: int, row: int, theme: dict[str, str]) -> str:
+        """Render result table."""
+        tab = app.tab
+        if row == 0:
+            return theme["bg"] + theme["line"] + BOX["tl"] + BOX["h"] * (width - 2) + BOX["tr"]
+        if row == 1:
+            return theme["bg"] + theme["line"] + BOX["v"] + theme["muted"] + fit(" Name                         Size       Modified           Path", width - 2) + theme["line"] + BOX["v"]
+        if row == height - 1:
+            return theme["bg"] + theme["line"] + BOX["bl"] + BOX["h"] * (width - 2) + BOX["br"]
+        result_index = tab.scroll + row - 2
+        if result_index >= len(tab.results):
+            return theme["bg"] + theme["line"] + BOX["v"] + " " * (width - 2) + BOX["v"]
+        entry = tab.results[result_index]
+        selected = result_index == tab.selected
+        style = theme["selected"] if selected else (theme["cyan"] if entry.is_dir else theme["green"] if entry.ext in TYPE_MACROS["exe"] else theme["fg"])
+        icon = "📁" if entry.is_dir else "◆"
+        line = f" {icon} {fit_plain(entry.name, 27)} {format_size(entry.size):>9} {format_time(entry.modified):<16} {entry.parent}"
+        return theme["bg"] + theme["line"] + BOX["v"] + style + fit(line, width - 2) + theme["line"] + BOX["v"]
+
+    def preview(self, app: "App", width: int, height: int, row: int, theme: dict[str, str]) -> str:
+        """Render preview pane."""
+        tab = app.tab
+        if row == 0:
+            return theme["panel"] + theme["line"] + BOX["tl"] + BOX["h"] * (width - 2) + BOX["tr"]
+        if row == height - 1:
+            return theme["panel"] + theme["line"] + BOX["bl"] + BOX["h"] * (width - 2) + BOX["br"]
+        lines = app.preview_lines(width - 2, height - 2)
+        text = lines[row - 1] if row - 1 < len(lines) else ""
+        return theme["panel"] + theme["line"] + BOX["v"] + theme["muted"] + fit(text, width - 2) + theme["line"] + BOX["v"]
+
+    def status(self, app: "App", width: int, theme: dict[str, str]) -> str:
+        """Render status bar."""
+        http = f"HTTP:{app.http.port}" if app.http else "HTTP:off"
+        msg = app.message[-90:]
+        return fit(f" {http} | sort:{app.tab.sort} | theme:{app.theme} | {msg}", width)
+
+
+class App:
+    """Application controller."""
+
+    def __init__(self, roots: list[Path] | None = None, store_root: Path | None = None) -> None:
+        self.store = Store(store_root)
+        self.status: queue.Queue[str] = queue.Queue()
+        self.indexer = Indexer(self.store, self.status)
+        self.search = SearchEngine()
+        self.tabs = [Tab()]
+        self.active_tab = 0
+        self.total = 0
+        self.theme = self.store.settings.get("theme", "dark") if self.store.settings.get("theme") in THEMES else "dark"
+        self.message = "Ready"
+        self.terminal = Terminal()
+        self.renderer = Renderer(self.terminal)
+        self.http: HttpSearchServer | None = None
+        self.roots = roots
+        self.running = True
+        self.last_search = 0.0
+
+    @property
+    def tab(self) -> Tab:
+        """Return active tab."""
+        return self.tabs[self.active_tab]
+
+    def start(self) -> None:
+        """Run the TUI application loop."""
+        old_title = ""
+        try:
+            if os.name == "nt":
+                old_title = ctypes.create_unicode_buffer(512)
+                ctypes.windll.kernel32.GetConsoleTitleW(old_title, 512)
+                ctypes.windll.kernel32.SetConsoleTitleW(f"{APP_NAME} Python")
+            self.terminal.write(ALT_SCREEN + HIDE_CURSOR + CLEAR + "\x1b[H")
+            self.indexer.start(self.roots)
+            self.refresh(force=True)
+            while self.running:
+                self.drain_status()
+                key = self.terminal.read_key()
+                if key:
+                    self.handle_key(key)
+                self.refresh()
+                self.renderer.draw(self)
+                time.sleep(0.016)
+        finally:
+            self.shutdown()
+            if os.name == "nt" and old_title:
+                ctypes.windll.kernel32.SetConsoleTitleW(old_title.value)
+
+    def shutdown(self) -> None:
+        """Persist state and restore terminal state."""
+        self.indexer.stop.set()
+        if self.http:
+            self.http.stop()
+        self.store.settings["theme"] = self.theme
+        self.store.save()
+        self.terminal.write(RESET + SHOW_CURSOR + MAIN_SCREEN)
+
+    def drain_status(self) -> None:
+        """Drain worker status messages."""
+        while True:
+            try:
+                self.message = self.status.get_nowait()
+            except queue.Empty:
+                return
+
+    def refresh(self, force: bool = False) -> None:
+        """Refresh search results with a 50 ms debounce."""
+        now = time.perf_counter()
+        if not force and now - self.last_search < 0.05:
+            return
+        self.last_search = now
+        tab = self.tab
+        results, total = self.search.search(
+            self.indexer.snapshot(),
+            tab.query,
+            regex=tab.regex,
+            case=tab.case,
+            sort=tab.sort,
+            limit=int(self.store.settings.get("max_results", 10000)),
+            bookmarks=self.store.bookmarks,
+        )
+        tab.results = results
+        self.total = total
+        tab.selected = min(tab.selected, max(0, len(results) - 1))
+        if tab.selected < tab.scroll:
+            tab.scroll = tab.selected
+        if tab.selected >= tab.scroll + 20:
+            tab.scroll = max(0, tab.selected - 19)
+
+    def handle_key(self, key: str) -> None:
+        """Dispatch keyboard actions."""
+        tab = self.tab
+        if key == "escape" or key == "ctrl_q":
+            self.running = False
+        elif key == "backspace":
+            tab.query = tab.query[:-1]
+            self.refresh(True)
+        elif key == "delete":
+            tab.query = ""
+            self.refresh(True)
+        elif key == "up":
+            tab.selected = max(0, tab.selected - 1)
+        elif key == "down":
+            tab.selected = min(max(0, len(tab.results) - 1), tab.selected + 1)
+        elif key == "pageup":
+            tab.selected = max(0, tab.selected - 15)
+        elif key == "pagedown":
+            tab.selected = min(max(0, len(tab.results) - 1), tab.selected + 15)
+        elif key == "home":
+            tab.selected = 0
+        elif key == "end":
+            tab.selected = max(0, len(tab.results) - 1)
+        elif key == "enter":
+            self.open_selected()
+        elif key == "f1":
+            self.message = "Keys: type search | arrows move | Enter open | F3 case | F4 regex | F5 reindex | F6 sort | F11 preview | Ctrl+H HTTP | Ctrl+T theme | Esc quit"
+        elif key == "f3":
+            tab.case = not tab.case
+            self.refresh(True)
+        elif key == "f4":
+            tab.regex = not tab.regex
+            self.refresh(True)
+        elif key == "f5":
+            self.indexer.start(self.roots)
+        elif key == "f6":
+            modes = ["relevance", "name_asc", "name_desc", "path_asc", "path_desc", "size_desc", "dm_desc", "ext_asc", "runcount_desc"]
+            tab.sort = modes[(modes.index(tab.sort) + 1) % len(modes)] if tab.sort in modes else "relevance"
+            self.refresh(True)
+        elif key == "f11":
+            tab.preview = not tab.preview
+        elif key == "f12":
+            self.export_results()
+        elif key == "ctrl_t":
+            self.theme = "light" if self.theme == "dark" else "dark"
+            self.renderer.previous = ""
+        elif key == "ctrl_h":
+            self.toggle_http()
+        elif key == "ctrl_s":
+            self.bookmark()
+        elif key == "ctrl_b":
+            tab.query = "bookmark:true"
+            self.refresh(True)
+        elif key == "ctrl_n":
+            if len(self.tabs) < 9:
+                self.tabs.append(Tab())
+                self.active_tab = len(self.tabs) - 1
+        elif key == "ctrl_w":
+            if len(self.tabs) > 1:
+                self.tabs.pop(self.active_tab)
+                self.active_tab = max(0, self.active_tab - 1)
+        elif len(key) == 1 and key >= " ":
+            tab.query += key
+            self.refresh(True)
+        else:
+            self.message = f"Unsupported key: {key}"
+
+    def selected(self) -> Entry | None:
+        """Return selected entry."""
+        tab = self.tab
+        if not tab.results:
+            return None
+        return tab.results[tab.selected]
+
+    def open_selected(self) -> None:
+        """Open selected path with the OS shell."""
+        entry = self.selected()
+        if not entry:
+            return
+        self.store.run_counts[entry.path] = self.store.run_counts.get(entry.path, 0) + 1
+        entry.run_count += 1
+        try:
+            os.startfile(entry.path)  # type: ignore[attr-defined]
+            self.message = f"Opened {entry.name}"
+        except Exception as exc:
+            self.message = f"Open failed: {exc}"
+
+    def bookmark(self) -> None:
+        """Save selected path or current query as a bookmark."""
+        entry = self.selected()
+        self.store.bookmarks.append({
+            "name": entry.name if entry else self.tab.query,
+            "path": entry.path if entry else "",
+            "query": self.tab.query,
+            "created": datetime.now().isoformat(),
+        })
+        self.message = "Bookmark saved"
+
+    def toggle_http(self) -> None:
+        """Start or stop HTTP search."""
+        if self.http:
+            self.http.stop()
+            self.http = None
+            self.message = "HTTP stopped"
+            return
+        port = int(self.store.settings.get("http_port", 8876))
+        try:
+            self.http = HttpSearchServer(self, port)
+            self.message = self.http.start()
+        except OSError as exc:
+            self.http = None
+            self.message = f"HTTP failed: {exc}"
+
+    def preview_lines(self, width: int, height: int) -> list[str]:
+        """Return preview lines for selected entry."""
+        entry = self.selected()
+        if not entry:
+            return ["No selection"]
+        path = Path(entry.path)
+        lines = [entry.name, entry.path, f"Size {format_size(entry.size)}", f"Modified {format_time(entry.modified)}", ""]
+        if entry.is_dir:
+            try:
+                lines.extend([f"↳ {p.name}" for p in list(path.iterdir())[: max(0, height - len(lines))]])
+            except OSError as exc:
+                lines.append(f"Cannot read folder: {exc}")
+            return [fit_plain(x, width) for x in lines]
+        if entry.size <= 1_000_000 and entry.ext in TYPE_MACROS["code"].union(TYPE_MACROS["doc"]):
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    lines.extend(line.rstrip("\n") for _, line in zip(range(max(0, height - len(lines))), handle))
+                return [fit_plain(x, width) for x in lines]
+            except OSError as exc:
+                lines.append(f"Preview failed: {exc}")
+        else:
+            try:
+                data = path.read_bytes()[:256]
+                for i in range(0, len(data), 16):
+                    lines.append(f"{i:08X}  " + " ".join(f"{b:02X}" for b in data[i:i + 16]))
+            except OSError as exc:
+                lines.append(f"Hex failed: {exc}")
+        return [fit_plain(x, width) for x in lines[:height]]
+
+    def export_results(self) -> None:
+        """Export current results to CSV."""
+        path = self.store.root / f"export_{datetime.now():%Y%m%d_%H%M%S}.csv"
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["name", "path", "size", "modified"])
+            writer.writeheader()
+            for entry in self.tab.results:
+                writer.writerow({"name": entry.name, "path": entry.path, "size": entry.size, "modified": datetime.fromtimestamp(entry.modified).isoformat()})
+        self.message = f"Exported {len(self.tab.results):,} rows to {path}"
+
+
+def parse_size(value: str) -> int:
+    """Parse human size text into bytes."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(b|kb|mb|gb|tb)?", value.strip().lower())
+    if not match:
+        return 0
+    number = float(match.group(1))
+    unit = match.group(2) or "b"
+    scale = {"b": 1, "kb": 1024, "mb": 1024**2, "gb": 1024**3, "tb": 1024**4}[unit]
+    return int(number * scale)
+
+
+def number_filter(number: int, expr: str, parser: Callable[[str], int]) -> bool:
+    """Evaluate >, <, =, and a..b numeric filters."""
+    expr = expr.strip()
+    if ".." in expr:
+        left, right = expr.split("..", 1)
+        return parser(left) <= number <= parser(right)
+    match = re.fullmatch(r"(>=|<=|>|<|=)?(.+)", expr)
+    if not match:
+        return False
+    op, raw = match.group(1) or "=", match.group(2)
+    value = parser(raw)
+    return {">": number > value, "<": number < value, ">=": number >= value, "<=": number <= value, "=": number == value}[op]
+
+
+def date_filter(date: datetime, expr: str) -> bool:
+    """Evaluate named and range date filters."""
+    today = datetime.now().date()
+    value = expr.lower()
+    if value == "today":
+        return date.date() == today
+    if value == "yesterday":
+        return date.date() == today - timedelta(days=1)
+    if value == "thisweek":
+        return date.date() >= today - timedelta(days=today.weekday())
+    if value == "thismonth":
+        return date.year == today.year and date.month == today.month
+    if ".." in value:
+        left, right = value.split("..", 1)
+        return datetime.fromisoformat(left).date() <= date.date() <= datetime.fromisoformat(right).date()
+    try:
+        return date.date() == datetime.fromisoformat(value).date()
+    except ValueError:
+        return False
+
+
+def format_size(size: int) -> str:
+    """Format byte count."""
+    if size <= 0:
+        return "0"
+    units = ["B", "K", "M", "G", "T"]
+    power = min(int(math.log(size, 1024)), len(units) - 1)
+    return f"{size / (1024 ** power):.1f}{units[power]}"
+
+
+def format_time(timestamp: float) -> str:
+    """Format timestamp for table rows."""
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
+
+
+def fit(text: str, width: int) -> str:
+    """Fit ANSI-containing text approximately to width."""
+    raw = strip_ansi(text)
+    if len(raw) <= width:
+        return text + " " * (width - len(raw))
+    return text[: max(0, width - 1)] + "…"
+
+
+def fit_plain(text: str, width: int) -> str:
+    """Fit plain text to width."""
+    if width <= 0:
+        return ""
+    return text[: width - 1] + "…" if len(text) > width else text.ljust(width)
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI escape sequences."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+
+def gradient_title(text: str, width: int) -> str:
+    """Render a compact blue-to-gold title segment."""
+    colors = ["\x1b[38;2;56;189;248m", "\x1b[38;2;34;211;238m", "\x1b[38;2;74;222;128m", "\x1b[38;2;251;191;36m"]
+    chars = []
+    padded = fit_plain(text, max(0, width))
+    for i, ch in enumerate(padded):
+        chars.append(colors[min(len(colors) - 1, int(i / max(1, len(padded)) * len(colors)))] + ch)
+    return "".join(chars) + RESET
+
+
+def spinner() -> str:
+    """Return a time-based spinner glyph."""
+    return "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.time() * 12) % 10]
+
+
+def run_self_test() -> int:
+    """Run deterministic smoke tests."""
+    with tempfile.TemporaryDirectory(prefix="pseverything_py_") as tmp:
+        root = Path(tmp) / "tree"
+        root.mkdir()
+        (root / "alpha.txt").write_text("alpha", encoding="utf-8")
+        (root / "beta.py").write_text("print('beta')", encoding="utf-8")
+        (root / "media").mkdir()
+        (root / "media" / "song.mp3").write_bytes(b"music")
+        app = App([root], Path(tmp) / "store")
+        app.indexer.rebuild([root])
+        entries = app.indexer.snapshot()
+        checks = []
+        checks.append(("index", len(entries) >= 4))
+        checks.append(("search ext", app.search.search(entries, "ext:py")[1] == 1))
+        checks.append(("search or", app.search.search(entries, "alpha | beta")[1] == 2))
+        checks.append(("search not", app.search.search(entries, "!ext:mp3")[1] >= 3))
+        checks.append(("search type", app.search.search(entries, "type:audio")[1] == 1))
+        checks.append(("search size", app.search.search(entries, "size:>1b")[1] >= 3))
+        checks.append(("regex", app.search.search(entries, r".*\.py$", regex=True)[1] == 1))
+        app.refresh(True)
+        frame = app.renderer.compose(app)
+        checks.append(("render", "PSEverything" in strip_ansi(frame) and "alpha" in strip_ansi(frame)))
+        port = free_port()
+        app.http = HttpSearchServer(app, port)
+        app.http.start()
+        try:
+            import urllib.request
+
+            body = urllib.request.urlopen(f"http://127.0.0.1:{port}/search?q=py", timeout=3).read().decode("utf-8")
+            checks.append(("http", "beta.py" in body))
+        finally:
+            app.http.stop()
+        app.store.save()
+        app.store.save_index(entries)
+        checks.append(("persistence", len(Store(Path(tmp) / "store").load_index()) >= 4))
+        failed = [name for name, ok in checks if not ok]
+        for name, ok in checks:
+            print(("PASS" if ok else "FAIL"), name)
+        return 1 if failed else 0
+
+
+def free_port() -> int:
+    """Return an available localhost port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Program entrypoint."""
+    parser = argparse.ArgumentParser(description="PSEverything Python TUI")
+    parser.add_argument("--root", action="append", help="Root to index. Can be passed multiple times.")
+    parser.add_argument("--self-test", action="store_true", help="Run non-interactive verification.")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    roots = [Path(p).resolve() for p in args.root] if args.root else None
+    App(roots).start()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
