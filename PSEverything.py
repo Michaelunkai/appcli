@@ -1211,12 +1211,18 @@ def date_filter(date: datetime, expr: str) -> bool:
 
 
 def format_size(size: int) -> str:
-    """Format byte count."""
+    """Format byte count with explicit GB/MB units for file tables."""
     if size <= 0:
-        return "0"
-    units = ["B", "K", "M", "G", "T"]
-    power = min(int(math.log(size, 1024)), len(units) - 1)
-    return f"{size / (1024 ** power):.1f}{units[power]}"
+        return "0 B"
+    if size >= 1024 ** 4:
+        return f"{size / (1024 ** 4):,.2f} TB"
+    if size >= 1024 ** 3:
+        return f"{size / (1024 ** 3):,.2f} GB"
+    if size >= 1024 ** 2:
+        return f"{size / (1024 ** 2):,.2f} MB"
+    if size >= 1024:
+        return f"{size / 1024:,.2f} KB"
+    return f"{size:,} B"
 
 
 def format_time(timestamp: float) -> str:
@@ -1532,6 +1538,8 @@ if TextualApp is not None:
         """
 
         BINDINGS = [
+            Binding("up", "cursor_up", "Up", show=False),
+            Binding("down", "cursor_down", "Down", show=False),
             Binding("ctrl+f", "focus_search", "Search", show=True),
             Binding("/", "focus_search", "Search", show=False),
             Binding("f1", "help", "Help", show=True),
@@ -1657,6 +1665,34 @@ if TextualApp is not None:
                 return None
             index = min(table.cursor_row, len(self.results) - 1)
             return self.results[index]
+
+        def move_table_cursor(self, delta: int) -> None:
+            """Focus the results table and move the selected file row exactly one step."""
+            table = self.query_one("#results", DataTable)
+            if table.row_count == 0:
+                self.message = "No files visible yet - wait for scan or change search"
+                self.update_status()
+                return
+            next_row = max(0, min(table.row_count - 1, table.cursor_row + delta))
+            table.focus()
+            table.move_cursor(row=next_row, animate=False, scroll=True)
+            self.update_preview()
+
+        def action_cursor_up(self) -> None:
+            """Move selection up in the file table."""
+            self.move_table_cursor(-1)
+
+        def action_cursor_down(self) -> None:
+            """Move selection down in the file table."""
+            self.move_table_cursor(1)
+
+        def key_up(self) -> None:
+            """Always navigate files with the Up arrow."""
+            self.action_cursor_up()
+
+        def key_down(self) -> None:
+            """Always navigate files with the Down arrow."""
+            self.action_cursor_down()
 
         def update_preview(self) -> None:
             """Update the preview panel for the current selection."""
@@ -1957,6 +1993,7 @@ def run_self_test() -> int:
         checks.append(("regex", app.search.search(entries, r".*\.py$", regex=True)[1] == 1))
         app.refresh(True)
         checks.append(("default biggest first", app.tab.sort == "size_desc" and bool(app.tab.results) and app.tab.results[0].size >= app.tab.results[-1].size))
+        checks.append(("explicit size units", format_size(1024**3) == "1.00 GB" and format_size(2 * 1024**2) == "2.00 MB"))
         frame = app.renderer.compose(app)
         checks.append(("render", "PSEverything" in strip_ansi(frame) and "alpha" in strip_ansi(frame)))
         app.handle_key("f1")
@@ -1996,12 +2033,23 @@ def run_self_test() -> int:
                     await pilot.press("escape")
                     await pilot.press("/")
                     search_input = textual_app.query_one("#search", Input)
+                    focused_search = search_input.has_focus
                     await pilot.press("a", "l", "p", "h", "a")
                     await pilot.pause(0.2)
                     has_rows = textual_app.query_one("#results", DataTable).row_count > 0
+                    await pilot.press("ctrl+l")
+                    await pilot.pause(0.2)
+                    table = textual_app.query_one("#results", DataTable)
+                    start_row = table.cursor_row
+                    await pilot.press("down")
+                    await pilot.pause(0.1)
+                    moved_down = table.cursor_row == min(table.row_count - 1, start_row + 1)
+                    await pilot.press("up")
+                    await pilot.pause(0.1)
+                    moved_up = table.cursor_row == start_row
                     await pilot.press("f6")
                     sort_changed = textual_app.sort_mode != "size_desc"
-                    return has_help and search_input.has_focus and has_rows and sort_changed
+                    return has_help and focused_search and has_rows and moved_down and moved_up and table.has_focus and sort_changed
 
             checks.append(("textual smoke", asyncio.run(textual_smoke())))
         failed = [name for name, ok in checks if not ok]

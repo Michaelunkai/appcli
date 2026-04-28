@@ -30,7 +30,7 @@ Version: `0.2.0-python`.
 
 ## Indexing And Biggest-First Mode
 
-The Python app indexes in a background thread using `os.walk`, with per-directory error handling and live batch publication while the scan is still running. On Windows, the default launch scans all of `C:\` and shows results ranked from biggest to smallest immediately as batches arrive.
+The Python app indexes in a background thread using `os.walk`, with per-directory error handling and live batch publication while the scan is still running. On Windows, the default launch scans all of `C:\` and shows results ranked from biggest to smallest immediately as batches arrive. File sizes are displayed with explicit units such as `4.20 GB`, `812.50 MB`, `92.00 KB`, or `512 B`.
 
 Choose another drive with `--drive D`, pass multiple `--drive` values, or use `--all-drives` to scan every currently mounted Windows drive. Use `--root PATH` for a specific folder.
 
@@ -39,7 +39,7 @@ Choose another drive with `--drive D`, pass multiple `--drive` values, or use `-
 Text input edits the search immediately. The interface is optimized for low-friction navigation and simple buttons:
 
 - `F1` opens the in-app navigation cheat sheet.
-- `Up/Down` moves the table selection.
+- `Up/Down` always moves the selected file row in the results table.
 - `PageUp/PageDown`, `Home`, and `End` jump through results.
 - `Enter` opens the selected file or folder.
 - `Delete` opens a confirmation dialog and sends the selected file/folder to the Windows Recycle Bin.
