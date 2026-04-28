@@ -1491,12 +1491,32 @@ class DrivePickerScreen(ModalScreen[list[Path] | None]):
 
 if TextualApp is not None:
 
+    class SearchInput(Input):
+        """Search input that keeps Up/Down dedicated to result navigation."""
+
+        def key_up(self, event) -> None:
+            """Move file selection up instead of moving inside input history."""
+            event.stop()
+            self.app.action_cursor_up()
+
+        def key_down(self, event) -> None:
+            """Move file selection down instead of moving inside input history."""
+            event.stop()
+            self.app.action_cursor_down()
+
     class EverythingTextualApp(TextualApp):
         """Textual UI for PSEverything."""
 
         CSS = """
         Screen {
             background: #08111f;
+        }
+        #app-title {
+            height: 1;
+            background: #020617;
+            color: #e2e8f0;
+            text-style: bold;
+            padding: 0 1;
         }
         #topbar {
             height: 3;
@@ -1505,7 +1525,8 @@ if TextualApp is not None:
         }
         #search {
             width: 1fr;
-            margin: 0 1 0 0;
+            height: 3;
+            margin: 0;
         }
         #actions {
             height: 3;
@@ -1513,7 +1534,11 @@ if TextualApp is not None:
             padding: 0 1;
         }
         Button {
-            margin-right: 1;
+            min-width: 8;
+            margin: 0 1 0 0;
+        }
+        #btn-parent, #btn-filter, #btn-http {
+            min-width: 7;
         }
         #main {
             height: 1fr;
@@ -1523,8 +1548,8 @@ if TextualApp is not None:
             height: 1fr;
         }
         #preview {
-            width: 38;
-            min-width: 28;
+            width: 34;
+            min-width: 24;
             border-left: solid #334155;
             padding: 1;
             color: #cbd5e1;
@@ -1541,7 +1566,6 @@ if TextualApp is not None:
             Binding("up", "cursor_up", "Up", show=False),
             Binding("down", "cursor_down", "Down", show=False),
             Binding("ctrl+f", "focus_search", "Search", show=True),
-            Binding("/", "focus_search", "Search", show=False),
             Binding("f1", "help", "Help", show=True),
             Binding("f5", "reindex", "Reindex", show=True),
             Binding("f6", "cycle_sort", "Sort", show=True),
@@ -1566,7 +1590,7 @@ if TextualApp is not None:
             self.search = SearchEngine()
             self.roots = roots
             self.search_text = ""
-            self.sort_mode = str(self.store.settings.get("default_sort", "size_desc"))
+            self.sort_mode = "size_desc"
             self.filter_index = 0
             self.regex = False
             self.case = False
@@ -1579,24 +1603,23 @@ if TextualApp is not None:
 
         def compose(self) -> ComposeResult:
             """Build the Textual layout."""
-            yield Header(show_clock=True)
+            yield Static("PSEverything - live drive scan, biggest files first | Ctrl+F search | Up/Down navigate | Delete recycle | F1 help", id="app-title")
             with Horizontal(id="topbar"):
-                yield Input(id="search")
+                yield SearchInput(id="search")
                 yield Button("Help", id="btn-help")
             with Horizontal(id="actions"):
                 yield Button("Open", id="btn-open", variant="primary")
                 yield Button("Parent", id="btn-parent")
-                yield Button("Copy Path", id="btn-copy")
+                yield Button("Copy", id="btn-copy")
                 yield Button("Delete", id="btn-delete", variant="error")
                 yield Button("Filter", id="btn-filter")
-                yield Button("Drives", id="btn-drives")
+                yield Button("Drive", id="btn-drives")
                 yield Button("Sort", id="btn-sort")
                 yield Button("HTTP", id="btn-http")
             with Horizontal(id="main"):
                 yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
                 yield Static("Preview", id="preview")
             yield Static("Starting", id="status")
-            yield Footer()
 
         def on_mount(self) -> None:
             """Initialize table columns, timers, and live scan."""
@@ -1770,10 +1793,6 @@ if TextualApp is not None:
             """Focus search for terminals that bypass binding dispatch."""
             self.action_focus_search()
 
-        def key_slash(self) -> None:
-            """Focus search with slash, matching common finder UIs."""
-            self.action_focus_search()
-
         def action_clear_query(self) -> None:
             """Clear the search query."""
             self.query_one("#search", Input).value = ""
@@ -1796,7 +1815,6 @@ if TextualApp is not None:
             """Cycle table sort modes."""
             modes = ["size_desc", "size_asc", "name_asc", "name_desc", "path_asc", "path_desc", "dm_desc", "relevance", "runcount_desc"]
             self.sort_mode = modes[(modes.index(self.sort_mode) + 1) % len(modes)] if self.sort_mode in modes else "size_desc"
-            self.store.settings["default_sort"] = self.sort_mode
             self.message = f"Sort: {self.sort_mode}"
             self.refresh_results()
 
@@ -1926,7 +1944,6 @@ if TextualApp is not None:
             if self.http:
                 self.http.stop()
             self.indexer.stop.set()
-            self.store.settings["default_sort"] = self.sort_mode
             self.store.save()
             self.exit()
 
@@ -2024,14 +2041,17 @@ def run_self_test() -> int:
         checks.append(("persistence", len(Store(Path(tmp) / "store").load_index()) >= 4))
         if TextualApp is not None:
             async def textual_smoke() -> bool:
-                textual_app = EverythingTextualApp([root], Path(tmp) / "textual-store")
-                async with textual_app.run_test(size=(140, 40)) as pilot:
+                textual_store = Path(tmp) / "textual-store"
+                Store(textual_store).save_json("settings.json", {"default_sort": "size_asc", "max_results": 1000000, "http_port": 8876, "roots": []})
+                textual_app = EverythingTextualApp([root], textual_store)
+                async with textual_app.run_test(size=(80, 24)) as pilot:
                     await pilot.pause(0.2)
+                    starts_biggest = textual_app.sort_mode == "size_desc"
                     await pilot.press("f1")
                     await pilot.pause(0.1)
                     has_help = textual_app.screen_stack[-1].__class__.__name__ == "HelpScreen"
                     await pilot.press("escape")
-                    await pilot.press("/")
+                    await pilot.press("ctrl+f")
                     search_input = textual_app.query_one("#search", Input)
                     focused_search = search_input.has_focus
                     await pilot.press("a", "l", "p", "h", "a")
@@ -2041,6 +2061,7 @@ def run_self_test() -> int:
                     await pilot.pause(0.2)
                     table = textual_app.query_one("#results", DataTable)
                     start_row = table.cursor_row
+                    search_still_routes_arrows = textual_app.query_one("#search", Input).has_focus
                     await pilot.press("down")
                     await pilot.pause(0.1)
                     moved_down = table.cursor_row == min(table.row_count - 1, start_row + 1)
@@ -2049,7 +2070,7 @@ def run_self_test() -> int:
                     moved_up = table.cursor_row == start_row
                     await pilot.press("f6")
                     sort_changed = textual_app.sort_mode != "size_desc"
-                    return has_help and focused_search and has_rows and moved_down and moved_up and table.has_focus and sort_changed
+                    return starts_biggest and has_help and focused_search and has_rows and search_still_routes_arrows and moved_down and moved_up and table.has_focus and sort_changed
 
             checks.append(("textual smoke", asyncio.run(textual_smoke())))
         failed = [name for name, ok in checks if not ok]
