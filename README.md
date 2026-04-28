@@ -30,7 +30,19 @@ The Python app indexes configured roots in a background thread using `os.walk`, 
 
 ## Keybindings
 
-Text input edits the search. Supported keys include arrows, PageUp/PageDown, Home/End, Enter, Backspace, Delete, F1 help, F3 case, F4 regex, F5 reindex, F6 sort, F11 preview, F12 export, Ctrl+S bookmark, Ctrl+B bookmarks, Ctrl+N new tab, Ctrl+W close tab, Ctrl+H HTTP, Ctrl+T theme, and Esc/Ctrl+Q quit.
+Text input edits the search immediately. The interface is optimized for low-friction navigation:
+
+- `F1` opens the in-app navigation cheat sheet.
+- `Up/Down` or `j/k` moves the selection.
+- `PageUp/PageDown`, `Home`, and `End` jump through results.
+- `Enter` opens the selected file or folder.
+- `Delete` or `Ctrl+L` clears the query.
+- `F9` cycles common filters: All, Audio, Video, Images, Docs, Code, Exes, Archives, Bookmarks, Recent.
+- `Left/Right` or `Tab` switches tabs.
+- `Ctrl+N` opens a tab and `Ctrl+W` closes one.
+- `F3` toggles case, `F4` toggles regex, `F6` cycles sort, `F11` toggles preview.
+- `Ctrl+S` bookmarks, `Ctrl+B` shows bookmarks, `Ctrl+P` scopes to the selected parent, `Ctrl+F` searches the selected full path.
+- `Ctrl+H` toggles HTTP, `Ctrl+T` toggles theme, `Esc` or `Ctrl+Q` quits.
 
 Terminal hosts differ in how they report Ctrl+Shift and Alt combinations. Unsupported or ambiguous combinations are reported in the status bar instead of crashing.
 

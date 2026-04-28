@@ -98,6 +98,19 @@ TYPE_MACROS = {
     "archive": {".zip", ".7z", ".rar", ".tar", ".gz", ".bz2"},
 }
 
+QUICK_FILTERS = [
+    ("All", ""),
+    ("Audio", "type:audio"),
+    ("Video", "type:video"),
+    ("Images", "type:image"),
+    ("Docs", "type:doc"),
+    ("Code", "type:code"),
+    ("Exes", "type:exe"),
+    ("Archives", "type:archive"),
+    ("Bookmarks", "bookmark:true"),
+    ("Recent", "runcount:>0"),
+]
+
 
 @dataclasses.dataclass(slots=True)
 class Entry:
@@ -692,6 +705,8 @@ class Renderer:
         preview_w = max(28, width // 3) if tab.preview else 0
         side_w = 16
         body_h = height - 6
+        app.visible_rows = max(1, body_h - 3)
+        app.keep_selection_visible()
         table_w = width - side_w - preview_w - 2
         lines: list[str] = []
         lines.append(theme["bg"] + theme["fg"] + self.header(app, width) + RESET)
@@ -704,13 +719,15 @@ class Renderer:
             table = self.table(app, table_w, body_h, i, theme)
             preview = self.preview(app, preview_w, body_h, i, theme) if preview_w else ""
             lines.append(left + table + preview + RESET)
+        if app.show_help:
+            lines = self.overlay_help(lines, app, width, height, theme)
         lines.append(theme["panel2"] + theme["fg"] + self.status(app, width, theme) + RESET)
         return "\n".join(lines[:height])
 
     def header(self, app: "App", width: int) -> str:
         """Render the top brand bar."""
         title = f" ✦ {APP_NAME} Python {VERSION} "
-        subtitle = f"indexed {len(app.indexer.entries):,} | {spinner()} | q quit | F1 help"
+        subtitle = f"indexed {len(app.indexer.entries):,} | {spinner()} | F1 help | Esc quit"
         return gradient_title(title, width - len(strip_ansi(subtitle))) + subtitle
 
     def tabs(self, app: "App", width: int, theme: dict[str, str]) -> str:
@@ -724,9 +741,31 @@ class Renderer:
 
     def sidebar(self, app: "App", width: int, row: int, theme: dict[str, str]) -> str:
         """Render left filter rail."""
-        items = ["Audio", "Video", "Images", "Docs", "Code", "Exes", "Archives", "Bookmarks", "Recent", "", "F3 Case", "F4 Regex", "F5 Reindex", "F11 Preview", "Ctrl+H HTTP"]
+        active_filter = QUICK_FILTERS[app.filter_index][0]
+        items = [
+            "F9 Filters",
+            f"→ {active_filter}",
+            "",
+            "Type search",
+            "↑↓/jk Move",
+            "←→ Tabs",
+            "Enter Open",
+            "Del Clear",
+            "",
+            "F3 Case",
+            "F4 Regex",
+            "F5 Reindex",
+            "F6 Sort",
+            "F11 Preview",
+            "Ctrl+H HTTP",
+            "Ctrl+T Theme",
+            "Ctrl+L Clear",
+            "Ctrl+N Tab",
+            "Ctrl+W Close",
+        ]
         text = items[row] if row < len(items) else ""
-        return theme["panel"] + theme["line"] + BOX["v"] + theme["fg"] + fit(text, width - 1)
+        style = theme["accent"] if row in {0, 1} else theme["fg"]
+        return theme["panel"] + theme["line"] + BOX["v"] + style + fit(text, width - 1)
 
     def table(self, app: "App", width: int, height: int, row: int, theme: dict[str, str]) -> str:
         """Render result table."""
@@ -739,6 +778,14 @@ class Renderer:
             return theme["bg"] + theme["line"] + BOX["bl"] + BOX["h"] * (width - 2) + BOX["br"]
         result_index = tab.scroll + row - 2
         if result_index >= len(tab.results):
+            if not tab.results and row in {3, 4, 5, 6}:
+                hints = [
+                    "  Start typing to search the index",
+                    "  Press F5 to rebuild the index",
+                    "  Press F9 to cycle common filters",
+                    "  Use --root PATH for faster scoped startup",
+                ]
+                return theme["bg"] + theme["line"] + BOX["v"] + theme["muted"] + fit(hints[row - 3], width - 2) + theme["line"] + BOX["v"]
             return theme["bg"] + theme["line"] + BOX["v"] + " " * (width - 2) + BOX["v"]
         entry = tab.results[result_index]
         selected = result_index == tab.selected
@@ -762,7 +809,46 @@ class Renderer:
         """Render status bar."""
         http = f"HTTP:{app.http.port}" if app.http else "HTTP:off"
         msg = app.message[-90:]
-        return fit(f" {http} | sort:{app.tab.sort} | theme:{app.theme} | {msg}", width)
+        modes = []
+        if app.tab.regex:
+            modes.append("REGEX")
+        if app.tab.case:
+            modes.append("CASE")
+        if app.tab.preview:
+            modes.append("PREVIEW")
+        mode_text = ",".join(modes) or "normal"
+        selection = f"{app.tab.selected + 1 if app.tab.results else 0}/{len(app.tab.results):,}"
+        return fit(f" {http} | {mode_text} | sort:{app.tab.sort} | selected:{selection} | {msg}", width)
+
+    def overlay_help(self, lines: list[str], app: "App", width: int, height: int, theme: dict[str, str]) -> list[str]:
+        """Paint a centered help overlay into composed frame lines."""
+        raw = [strip_ansi(line) for line in lines]
+        box_w = min(92, max(58, width - 12))
+        help_lines = [
+            "PSEverything Navigation",
+            "",
+            "Type anywhere to search. Backspace edits. Delete/Ctrl+L clears.",
+            "Move: ↑/↓, j/k, PageUp/PageDown, Home/End. Open: Enter.",
+            "Tabs: Ctrl+N new, Ctrl+W close, Tab or ←/→ switch.",
+            "Filters: F9 cycles All, Audio, Video, Images, Docs, Code, Exes, Archives, Bookmarks, Recent.",
+            "Modes: F3 case, F4 regex, F6 sort, F11 preview, Ctrl+T theme.",
+            "Actions: Ctrl+S bookmark, Ctrl+B bookmarks, Ctrl+P parent, Ctrl+F selected path, F12 export.",
+            "HTTP: Ctrl+H toggles localhost /search JSON.",
+            "",
+            "Press F1 or Esc to close this help.",
+        ]
+        box_h = len(help_lines) + 2
+        top = max(3, (height - box_h) // 2)
+        left = max(2, (width - box_w) // 2)
+        border_top = BOX["tl"] + BOX["h"] * (box_w - 2) + BOX["tr"]
+        border_bottom = BOX["bl"] + BOX["h"] * (box_w - 2) + BOX["br"]
+        overlay = [border_top] + [BOX["v"] + fit_plain(text, box_w - 2) + BOX["v"] for text in help_lines] + [border_bottom]
+        for i, text in enumerate(overlay):
+            y = top + i
+            if 0 <= y < len(raw):
+                line = raw[y]
+                raw[y] = line[:left] + text + line[left + len(text):]
+        return [theme["bg"] + theme["fg"] + line + RESET for line in raw]
 
 
 class App:
@@ -784,6 +870,9 @@ class App:
         self.roots = roots
         self.running = True
         self.last_search = 0.0
+        self.visible_rows = 20
+        self.show_help = False
+        self.filter_index = 0
 
     @property
     def tab(self) -> Tab:
@@ -850,15 +939,29 @@ class App:
         tab.results = results
         self.total = total
         tab.selected = min(tab.selected, max(0, len(results) - 1))
+        self.keep_selection_visible()
+
+    def keep_selection_visible(self) -> None:
+        """Keep the selected row inside the visible result window."""
+        tab = self.tab
+        window = max(1, self.visible_rows)
         if tab.selected < tab.scroll:
             tab.scroll = tab.selected
-        if tab.selected >= tab.scroll + 20:
-            tab.scroll = max(0, tab.selected - 19)
+        if tab.selected >= tab.scroll + window:
+            tab.scroll = max(0, tab.selected - window + 1)
+        tab.scroll = max(0, min(tab.scroll, max(0, len(tab.results) - window)))
 
     def handle_key(self, key: str) -> None:
         """Dispatch keyboard actions."""
         tab = self.tab
-        if key == "escape" or key == "ctrl_q":
+        if self.show_help and key not in {"f1", "escape", "ctrl_q"}:
+            self.show_help = False
+        if key == "escape":
+            if self.show_help:
+                self.show_help = False
+            else:
+                self.running = False
+        elif key == "ctrl_q":
             self.running = False
         elif key == "backspace":
             tab.query = tab.query[:-1]
@@ -866,22 +969,38 @@ class App:
         elif key == "delete":
             tab.query = ""
             self.refresh(True)
-        elif key == "up":
+        elif key == "ctrl_l":
+            tab.query = ""
+            self.filter_index = 0
+            self.refresh(True)
+        elif key in {"up", "k"}:
             tab.selected = max(0, tab.selected - 1)
-        elif key == "down":
+            self.keep_selection_visible()
+        elif key in {"down", "j"}:
             tab.selected = min(max(0, len(tab.results) - 1), tab.selected + 1)
+            self.keep_selection_visible()
+        elif key == "left":
+            self.active_tab = (self.active_tab - 1) % len(self.tabs)
+            self.refresh(True)
+        elif key == "right":
+            self.active_tab = (self.active_tab + 1) % len(self.tabs)
+            self.refresh(True)
         elif key == "pageup":
             tab.selected = max(0, tab.selected - 15)
+            self.keep_selection_visible()
         elif key == "pagedown":
             tab.selected = min(max(0, len(tab.results) - 1), tab.selected + 15)
+            self.keep_selection_visible()
         elif key == "home":
             tab.selected = 0
+            self.keep_selection_visible()
         elif key == "end":
             tab.selected = max(0, len(tab.results) - 1)
+            self.keep_selection_visible()
         elif key == "enter":
             self.open_selected()
         elif key == "f1":
-            self.message = "Keys: type search | arrows move | Enter open | F3 case | F4 regex | F5 reindex | F6 sort | F11 preview | Ctrl+H HTTP | Ctrl+T theme | Esc quit"
+            self.show_help = not self.show_help
         elif key == "f3":
             tab.case = not tab.case
             self.refresh(True)
@@ -890,6 +1009,7 @@ class App:
             self.refresh(True)
         elif key == "f5":
             self.indexer.start(self.roots)
+            self.message = "Reindex started"
         elif key == "f6":
             modes = ["relevance", "name_asc", "name_desc", "path_asc", "path_desc", "size_desc", "dm_desc", "ext_asc", "runcount_desc"]
             tab.sort = modes[(modes.index(tab.sort) + 1) % len(modes)] if tab.sort in modes else "relevance"
@@ -908,6 +1028,16 @@ class App:
         elif key == "ctrl_b":
             tab.query = "bookmark:true"
             self.refresh(True)
+        elif key == "ctrl_p":
+            entry = self.selected()
+            if entry:
+                tab.query = f'parent:"{entry.parent}"'
+                self.refresh(True)
+        elif key == "ctrl_f":
+            entry = self.selected()
+            if entry:
+                tab.query = f'path:"{entry.path}"'
+                self.refresh(True)
         elif key == "ctrl_n":
             if len(self.tabs) < 9:
                 self.tabs.append(Tab())
@@ -916,6 +1046,15 @@ class App:
             if len(self.tabs) > 1:
                 self.tabs.pop(self.active_tab)
                 self.active_tab = max(0, self.active_tab - 1)
+        elif key == "tab":
+            self.active_tab = (self.active_tab + 1) % len(self.tabs)
+            self.refresh(True)
+        elif key == "f9":
+            self.filter_index = (self.filter_index + 1) % len(QUICK_FILTERS)
+            name, query = QUICK_FILTERS[self.filter_index]
+            tab.query = query
+            self.message = f"Filter: {name}"
+            self.refresh(True)
         elif len(key) == 1 and key >= " ":
             tab.query += key
             self.refresh(True)
@@ -1126,6 +1265,19 @@ def run_self_test() -> int:
         app.refresh(True)
         frame = app.renderer.compose(app)
         checks.append(("render", "PSEverything" in strip_ansi(frame) and "alpha" in strip_ansi(frame)))
+        app.handle_key("f1")
+        help_frame = strip_ansi(app.renderer.compose(app))
+        checks.append(("help overlay", app.show_help and "PSEverything Navigation" in help_frame))
+        app.handle_key("f1")
+        app.handle_key("f9")
+        checks.append(("quick filter", app.tab.query == "type:audio"))
+        app.handle_key("ctrl_l")
+        checks.append(("clear query", app.tab.query == ""))
+        app.handle_key("ctrl_n")
+        app.handle_key("left")
+        checks.append(("tab navigation", len(app.tabs) == 2 and app.active_tab == 0))
+        app.handle_key("j")
+        checks.append(("vim movement", app.tab.selected >= 0))
         port = free_port()
         app.http = HttpSearchServer(app, port)
         app.http.start()
